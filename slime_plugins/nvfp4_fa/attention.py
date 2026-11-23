@@ -61,34 +61,40 @@ def values(slabs):
     return _NVFP4.apply(blocks).transpose(-1, -2)
 
 
-def causal_pv(p, v, slabs, query_start, key_start):
+class NVFP4Operands:
+    block = BLOCK
+    rows = staticmethod(rows)
+    values = staticmethod(values)
+
+
+def causal_pv(p, v, slabs, query_start, key_start, operands=NVFP4Operands):
     # A query inside this tile must quantize its last V group using only
     # its visible values. Softmax masking alone cannot hide a future scale.
-    groups = p.unflatten(-1, (-1, BLOCK))
+    groups = p.unflatten(-1, (-1, operands.block))
     parts = pv(groups, slabs)
     first = max(0, key_start - query_start)
     stop = min(p.size(-2), key_start + p.size(-1) - query_start)
     if first < stop:
         pos = torch.arange(first, stop, device=p.device) + query_start - key_start
-        indices = pos // BLOCK
+        indices = pos // operands.block
         tail = v.index_select(-3, indices)
-        visible = torch.arange(BLOCK, device=p.device) <= (pos % BLOCK)[:, None]
-        tail = values(tail.masked_fill(~visible[..., None], 0))
+        visible = torch.arange(operands.block, device=p.device) <= (pos % operands.block)[:, None]
+        tail = operands.values(tail.masked_fill(~visible[..., None], 0))
         tail = tail.repeat_interleave(p.size(1) // tail.size(1), 1)
         idx = indices.view(1, 1, -1, 1, 1)
-        prob = groups[:, :, first:stop].gather(-2, idx.expand(*groups[:, :, first:stop].shape[:3], 1, BLOCK))
+        prob = groups[:, :, first:stop].gather(-2, idx.expand(*groups[:, :, first:stop].shape[:3], 1, operands.block))
         contribution = pv(prob.transpose(2, 3), tail).transpose(2, 3)
         corrected = parts[:, :, first:stop].scatter(-2, idx.expand_as(contribution), contribution)
         parts = torch.cat((parts[:, :, :first], corrected, parts[:, :, stop:]), dim=2)
     return parts.sum(-2)
 
 
-def _operands(q, k, v):
+def _operands(q, k, v, operands):
     repeat = q.size(1) // k.size(1)
-    k = rows(k.float()).repeat_interleave(repeat, 1)
-    raw = F.pad(v.float(), (0, 0, 0, -v.size(2) % TILE)).unflatten(2, (-1, BLOCK))
-    quant = values(raw)
-    return rows(q.float()), k, raw, quant.repeat_interleave(repeat, 1)
+    k = operands.rows(k.float()).repeat_interleave(repeat, 1)
+    raw = F.pad(v.float(), (0, 0, 0, -v.size(2) % TILE)).unflatten(2, (-1, operands.block))
+    quant = operands.values(raw)
+    return operands.rows(q.float()), k, raw, quant.repeat_interleave(repeat, 1)
 
 
 def _validate(q, k, v):
@@ -102,13 +108,13 @@ def _validate(q, k, v):
         raise ValueError("Disable TF32 for C4V16 FP32 accumulation")
 
 
-def attention(q, k, v, *, offset=0):
+def attention(q, k, v, *, offset=0, operands=NVFP4Operands):
     """Training or cached prefill. Offsets index the request's logical sequence."""
     _validate(q, k, v)
     if offset < 0 or offset + q.size(2) != k.size(2):
         raise ValueError("Q must be the suffix of the supplied KV history")
     with torch.autocast(q.device.type, enabled=False):
-        q, k, raw, quant = _operands(q, k, v)
+        q, k, raw, quant = _operands(q, k, v, operands)
         chunks = []
         for qs in range(0, q.size(2), TILE):
             query = q[:, :, qs : qs + TILE]
@@ -127,9 +133,9 @@ def attention(q, k, v, *, offset=0):
                 prob = bf(bf(score - highest).exp())
                 prob = F.pad(prob, (0, TILE - (ke - ks)))
                 denom = bf(bf(denom * alpha) + bf(prob.sum(-1, keepdim=True)))
-                p4 = rows(prob)
-                g = slice(ks // BLOCK, (ks + TILE) // BLOCK)
-                update = causal_pv(p4, raw[:, :, g], quant[:, :, g], start, ks)
+                p4 = operands.rows(prob)
+                g = slice(ks // operands.block, (ks + TILE) // operands.block)
+                update = causal_pv(p4, raw[:, :, g], quant[:, :, g], start, ks, operands)
                 num = bf(bf(num * alpha) + bf(update))
                 maximum = highest
             chunks.append((num / denom).bfloat16())
@@ -137,7 +143,7 @@ def attention(q, k, v, *, offset=0):
 
 
 @torch.no_grad()
-def decode(q, k, v, lengths):
+def decode(q, k, v, lengths, *, operands=NVFP4Operands):
     """Heterogeneous final queries, using zero padding only inside this call."""
     _validate(q, k, v)
     if q.size(2) != 1 or lengths.shape != (q.size(0),):
@@ -145,7 +151,7 @@ def decode(q, k, v, lengths):
     with torch.autocast(q.device.type, enabled=False):
         valid = torch.arange(k.size(2), device=q.device) < lengths[:, None]
         padding = ~valid[:, None, :, None]
-        q, k, _, v4 = _operands(q, k.masked_fill(padding, 0), v.masked_fill(padding, 0))
+        q, k, _, v4 = _operands(q, k.masked_fill(padding, 0), v.masked_fill(padding, 0), operands)
         score = bf((q @ k.transpose(-1, -2)) * (q.size(-1) ** -0.5)).squeeze(2)
         score = score.masked_fill(~valid[:, None, :], -torch.inf)
         tiles = F.pad(score, (0, -score.size(-1) % TILE), value=-torch.inf).unflatten(-1, (-1, TILE))
@@ -154,9 +160,9 @@ def decode(q, k, v, lengths):
         alpha = bf(bf(old - highest).exp())
         prob = bf(bf(tiles - highest.unsqueeze(-1)).exp())
         sums = bf(prob.sum(-1))
-        p4 = rows(prob).reshape(*prob.shape[:2], 1, -1, BLOCK)
+        p4 = operands.rows(prob).reshape(*prob.shape[:2], 1, -1, operands.block)
         parts = pv(p4, v4).squeeze(2)
-        contrib = bf(parts.unflatten(2, (-1, TILE // BLOCK)).sum(-2))
+        contrib = bf(parts.unflatten(2, (-1, TILE // operands.block)).sum(-2))
         den = torch.zeros_like(sums[..., :1])
         num = torch.zeros_like(q.squeeze(2))
         for t in range(sums.size(-1)):

@@ -2,7 +2,7 @@
 
 import torch
 
-from .attention import attention, decode
+from .attention import NVFP4Operands, attention, decode
 
 
 def addresses(batch, table):
@@ -23,7 +23,7 @@ def addresses(batch, table):
         found = (slots, lens)
     elif mode == "EXTEND":
         query_lens = list(batch.extend_seq_lens_cpu)
-        if len(query_lens) != len(lengths) or any(not 0 < n <= l for n, l in zip(query_lens, lengths)):
+        if len(query_lens) != len(lengths) or any(not 0 < n <= length for n, length in zip(query_lens, lengths, strict=True)):
             raise ValueError("Invalid cached prefill lengths")
         found = [
             (table[row, :length].long(), length - n, n)
@@ -36,6 +36,7 @@ def addresses(batch, table):
 
 
 def paged_forward(layer, q, k, v, batch, backend):
+    operands = getattr(layer, "fa_operands", NVFP4Operands)
     head_dim = layer.head_dim
     q = q.reshape(-1, layer.tp_q_head_num, head_dim)
     k = k.reshape(-1, layer.tp_k_head_num, head_dim)
@@ -44,21 +45,21 @@ def paged_forward(layer, q, k, v, batch, backend):
         raise ValueError("Unexpected KV write count")
     cache = backend.token_to_kv_pool
     if cache.dtype != torch.bfloat16 or k.dtype != cache.dtype or v.dtype != k.dtype:
-        raise ValueError("The W16A16 recipe requires a BF16 KV pool")
+        raise ValueError("The attention recipe requires a BF16 KV pool")
     cache.set_kv_buffer(layer, batch.out_cache_loc, k, v)
     keys, vals = cache.get_key_buffer(layer.layer_id), cache.get_value_buffer(layer.layer_id)
     layout = addresses(batch, backend.req_to_token_pool.req_to_token)
     if batch.forward_mode.name == "DECODE":
         slots, lens = layout
         k, v = (x[slots].transpose(1, 2) for x in (keys, vals))
-        result = decode(q.unsqueeze(2), k, v, lens).squeeze(2)
+        result = decode(q.unsqueeze(2), k, v, lens, operands=operands).squeeze(2)
     else:
         pieces = []
         start = 0
         for slots, offset, n in layout:
             k, v = (x.index_select(0, slots).transpose(0, 1).unsqueeze(0) for x in (keys, vals))
             query = q[start : start + n].transpose(0, 1).unsqueeze(0)
-            pieces.append(attention(query, k, v, offset=offset).squeeze(0).transpose(0, 1))
+            pieces.append(attention(query, k, v, offset=offset, operands=operands).squeeze(0).transpose(0, 1))
             start += n
         if start != len(q):
             raise ValueError("Packed queries differ from SGLang's extend metadata")

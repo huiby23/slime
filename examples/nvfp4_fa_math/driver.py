@@ -14,12 +14,13 @@ from slime_plugins.nvfp4_fa.records import verified_save
 def main():
     run = Path(os.environ["NVFP4_FA_RUN"])
     job = json.loads((run / "run.json").read_text())
-    if torch.cuda.device_count() != 8 or any("A100" not in torch.cuda.get_device_name(i) for i in range(8)):
-        raise RuntimeError("Expose the eight allocated A100 GPUs to this container")
+    gpus = job.get("gpus", 8)
+    if torch.cuda.device_count() != gpus or any("A100" not in torch.cuda.get_device_name(i) for i in range(gpus)):
+        raise RuntimeError(f"Expose exactly {gpus} A100 GPUs to this container")
     torch.backends.cuda.matmul.allow_tf32 = False
     ray.init(
         address="local",
-        num_gpus=8,
+        num_gpus=gpus,
         include_dashboard=False,
         namespace="nvfp4-fa-math",
         object_store_memory=4 * 1024**3,

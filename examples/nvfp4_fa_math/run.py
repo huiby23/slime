@@ -1,4 +1,4 @@
-"""Build or launch the eight-A100 Qwen3-4B NVFP4-FA experiment."""
+"""Build or launch a Qwen3-4B MATH FA simulation on A100."""
 
 import argparse
 import hashlib
@@ -13,6 +13,9 @@ from .data import HASHES, verify
 from slime_plugins.nvfp4_fa.records import checkpoint, write_json
 
 REPO = Path(__file__).resolve().parents[2]
+NV = "nvfp4-w16a16-c4v16"
+MX = "mxfp4-w4a4-c4v16"
+
 MODEL_FILES = {
     "tokenizer.json": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4",
     "tokenizer_config.json": "d5d09f07b48c3086c508b30d1c9114bd1189145b74e982a265350c923acd8101",
@@ -60,9 +63,12 @@ def file_hash(path):
         return hashlib.file_digest(src, "sha256").hexdigest()
 
 
-def identity():
+def identity(precision=NV):
     h = hashlib.sha256()
-    for folder in (REPO / "slime_plugins/nvfp4_fa", Path(__file__).parent):
+    folders = [REPO / "slime_plugins/nvfp4_fa", Path(__file__).parent]
+    if precision == MX:
+        folders.append(REPO / "slime_plugins/mxfp4_fa")
+    for folder in folders:
         for p in sorted(folder.rglob("*.py")):
             h.update(str(p.relative_to(REPO)).encode())
             h.update(p.read_bytes())
@@ -71,9 +77,19 @@ def identity():
     return h.hexdigest()
 
 
-def arguments(model, data, run, parent=None, step=0):
+def arguments(model, data, run, parent=None, step=0, *, precision=NV, gpus=8):
     ckpt = run / "checkpoints"
     args = shlex.split(FLAGS)
+    if precision not in (NV, MX) or gpus not in (2, 8):
+        raise ValueError("Unsupported precision or A100 count")
+    for flag in ("--actor-num-gpus-per-node", "--rollout-num-gpus", "--num-gpus-per-node"):
+        args[args.index(flag) + 1] = str(gpus)
+    architecture = "NVFP4FAQwen3ForCausalLM"
+    if precision == MX:
+        architecture = "MXFP4W4A4C4V16Qwen3ForCausalLM"
+        args[args.index("--spec") + 1] = "slime_plugins.mxfp4_fa.megatron"
+        args[args.index("--custom-megatron-before-train-step-hook-path") + 1] = "slime_plugins.mxfp4_fa.megatron.trainer_coverage"
+        args += ["--custom-model-provider-path", "slime_plugins.mxfp4_fa.megatron.model_provider"]
     args += [
         "--hf-checkpoint",
         str(model),
@@ -99,7 +115,7 @@ def arguments(model, data, run, parent=None, step=0):
         "--apply-chat-template-kwargs",
         json.dumps({"enable_thinking": False}),
         "--sglang-json-model-override-args",
-        json.dumps({"architectures": ["NVFP4FAQwen3ForCausalLM"]}),
+        json.dumps({"architectures": [architecture]}),
     ]
     if parent:
         args += ["--ckpt-step", str(step - 1)]
@@ -113,13 +129,18 @@ def main():
     parser.add_argument("--data", required=True, type=Path)
     parser.add_argument("--run-dir", required=True, type=Path)
     parser.add_argument("--resume-from", type=Path, help="Completed checkpoint in a previous attempt directory")
+    parser.add_argument("--precision", choices=(NV, MX), default=NV)
+    parser.add_argument("--gpus", type=int, choices=(2, 8), help="Defaults to 2 for MXFP4 and 8 for NVFP4")
     opts = parser.parse_args()
+    gpus = opts.gpus or (2 if opts.precision == MX else 8)
     run, model, data = [p.resolve() for p in (opts.run_dir, opts.model, opts.data)]
     parent = opts.resume_from.resolve() if opts.resume_from else None
     step = 0
-    protocol = identity()
+    protocol = identity(opts.precision)
     if parent:
         source = json.loads((parent / "run.json").read_text())
+        if source.get("precision", NV) != opts.precision or source.get("gpus", 8) != gpus:
+            raise ValueError("Resume requires the same precision and GPU topology")
         if source["implementation"] != protocol:
             raise ValueError("Resume requires the same numerical and training code")
         markers = sorted((parent / "saved").glob("step_*.json"))
@@ -127,9 +148,9 @@ def main():
             raise ValueError("No verified full checkpoint available")
         step = json.loads(markers[-1].read_text())["step"]
         checkpoint(parent, step)
-    args = arguments(model, data, run, parent, step)
+    args = arguments(model, data, run, parent, step, precision=opts.precision, gpus=gpus)
     env = dict(
-        SGLANG_EXTERNAL_MODEL_PACKAGE="slime_plugins.nvfp4_fa.sglang_models",
+        SGLANG_EXTERNAL_MODEL_PACKAGE=("slime_plugins.mxfp4_fa.sglang_models" if opts.precision == MX else "slime_plugins.nvfp4_fa.sglang_models"),
         SLIME_DESTROY_WORLD_PROCESS_GROUP="0",
         CUDA_DEVICE_MAX_CONNECTIONS="1",
         NVIDIA_TF32_OVERRIDE="0",
@@ -142,6 +163,8 @@ def main():
     cmd = [sys.executable, "-m", "examples.nvfp4_fa_math.driver", *args]
     plan = dict(
         command=cmd,
+        precision=opts.precision,
+        gpus=gpus,
         model=str(model),
         model_hashes=MODEL_FILES,
         data=str(data),

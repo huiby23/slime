@@ -2,10 +2,12 @@
 
 import torch
 
-from .attention import attention
+from .attention import NVFP4Operands, attention
 
 
 class PackedAttention(torch.nn.Module):
+    operands = NVFP4Operands
+
     def __init__(self, config, layer_number, attn_mask_type, attention_type, **kwargs):
         super().__init__()
         if (
@@ -52,7 +54,7 @@ class PackedAttention(torch.nn.Module):
             if stop <= start:
                 raise ValueError("Empty or reversed packed sequence")
             q, k, v = (x[start:stop].transpose(0, 1).unsqueeze(0) for x in (query, key, value))
-            out.append(attention(q, k, v).squeeze(0).transpose(0, 1))
+            out.append(attention(q, k, v, operands=self.operands).squeeze(0).transpose(0, 1))
         return torch.cat(out, 0).contiguous()
 
 

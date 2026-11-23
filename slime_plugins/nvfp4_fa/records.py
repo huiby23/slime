@@ -35,7 +35,7 @@ def trainer_coverage(args, rollout_id, step_id, model, optimizer, opt_param_sche
         return
     count = sum(isinstance(module, PackedAttention) for chunk in model for module in chunk.modules())
     if count != 36:
-        raise RuntimeError(f"Expected 36 NVFP4 training layers, got {count}")
+        raise RuntimeError(f"Expected 36 quantized attention training layers, got {count}")
     write_json(
         Path(args.save).parent / "coverage" / f"trainer_{dist.get_rank()}.json",
         dict(rank=dist.get_rank(), layers=count),
@@ -46,8 +46,8 @@ def trainer_coverage(args, rollout_id, step_id, model, optimizer, opt_param_sche
 def evaluation(rollout_id, args, data, extra_metrics=None):
     step = 0 if rollout_id == 0 else rollout_id + 1
     root = Path(args.save).parent
-    if len(list((root / "coverage").glob("sg_*_DECODE.json"))) < 8:
-        raise RuntimeError("Missing native NVFP4 decode evidence from eight rollout processes")
+    if len(list((root / "coverage").glob("sg_*_DECODE.json"))) < getattr(args, "rollout_num_gpus", 8):
+        raise RuntimeError("Missing decode evidence from the requested rollout processes")
     group = data["math500"]
     answers = []
     for sample, reward, truncated in zip(group["samples"], group["rewards"], group["truncated"], strict=True):

@@ -80,6 +80,13 @@ class Core(unittest.TestCase):
             self.assertEqual(t.grad[:, :, 43:].abs().max().item(), 0.0)
 
     def test_packed_trainer_and_native_request_addresses(self):
+        self._check_packed_trainer_and_request_addresses(PackedAttention)
+
+    def test_mxfp4_packed_trainer_and_native_request_addresses(self):
+        from slime_plugins.mxfp4_fa.megatron import MXFP4PackedAttention
+        self._check_packed_trainer_and_request_addresses(MXFP4PackedAttention)
+
+    def _check_packed_trainer_and_request_addresses(self, attention_cls):
         q, k, v = self.tensors(25)
         split = (0, 9, 25)
         thd = [x.squeeze(0).transpose(0, 1) for x in (q, k, v)]
@@ -88,7 +95,7 @@ class Core(unittest.TestCase):
             qkv_format="thd", cu_seqlens_q=cu, cu_seqlens_kv=cu, cu_seqlens_q_padded=None, cu_seqlens_kv_padded=None
         )
         cfg = SimpleNamespace(attention_dropout=0, context_parallel_size=1, tensor_model_parallel_size=1)
-        core = PackedAttention(cfg, 1, SimpleNamespace(name="causal"), "self")
+        core = attention_cls(cfg, 1, SimpleNamespace(name="causal"), "self")
         trainer = core(*thd, None, packed_seq_params=p)
         perm = torch.randperm(25, device=self.device)
         table = torch.zeros(2, 16, device=self.device, dtype=torch.long)
@@ -109,7 +116,7 @@ class Core(unittest.TestCase):
                 return vals
 
         backend = SimpleNamespace(token_to_kv_pool=Cache(), req_to_token_pool=SimpleNamespace(req_to_token=table))
-        layer = SimpleNamespace(layer_id=0, head_dim=32, tp_q_head_num=4, tp_k_head_num=2)
+        layer = SimpleNamespace(layer_id=0, head_dim=32, tp_q_head_num=4, tp_k_head_num=2, fa_operands=attention_cls.operands)
         batch = SimpleNamespace(
             forward_mode=SimpleNamespace(name="EXTEND"),
             seq_lens_cpu=torch.tensor([9, 16]),
