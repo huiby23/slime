@@ -1,0 +1,9 @@
+{
+  "extends": "base.json",
+  "name": "gsm8k_1to5_base",
+  "trainer": "bf16",
+  "training": {"updates": 300, "prompts": 16, "answers": 8, "response_tokens": 1024, "context_tokens": 2048, "save_interval": 25},
+  "optimizer": {"lr": 3e-6},
+  "noise": {"sigma": 0.02, "seed": 20261110, "distribution": "relative_initial"},
+  "data": {"dataset": "gsm8k", "screening": "correct_count", "train_questions": 2496, "eval_questions": 512, "screen_samples": 8, "min_correct": 1, "max_correct": 5}
+}

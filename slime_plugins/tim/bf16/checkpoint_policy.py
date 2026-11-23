@@ -13,6 +13,7 @@ import os
 import shutil
 import uuid
 from datetime import datetime, timezone
+from itertools import chain
 from pathlib import Path
 
 
@@ -47,7 +48,7 @@ def _point(root, name, target):
 
 
 def prune(root):
-    """Delete owned snapshots except best, last, and pinned early targets."""
+    """Delete owned snapshots except best, last, and pinned targets."""
     snapshots = root / ".snapshots"
     keep = set()
     for name in ("best", "last"):
@@ -56,9 +57,9 @@ def prune(root):
             target = pointer.resolve(strict=True)
             target.relative_to(snapshots.resolve())
             keep.add(target)
-    for pointer in (root / "early").glob("step_*"):
+    for pointer in chain((root / "early").glob("step_*"), (root / "periodic").glob("step_*")):
         if not pointer.is_symlink():
-            raise RuntimeError("Refusing an unmanaged early checkpoint: " + str(pointer))
+            raise RuntimeError("Refusing an unmanaged checkpoint: " + str(pointer))
         target = pointer.resolve(strict=True)
         target.relative_to(snapshots.resolve())
         keep.add(target)
@@ -83,6 +84,14 @@ def publish_last(root, pending, rollout_id):
     _point(root, "last", target)
     state = _state(root)
     state["last"] = {"rollout_id": rollout_id, "completed_updates": rollout_id + 1, "snapshot": str(target)}
+    interval = int(os.environ.get("TIM_PIN_CHECKPOINT_INTERVAL", "0"))
+    if interval and (rollout_id + 1) % interval == 0:
+        directory = root / "periodic"
+        directory.mkdir(exist_ok=True)
+        name = f"step_{rollout_id + 1:07d}"
+        _point(directory, name, target)
+        state["policy"] = "best-last-periodic"
+        state.setdefault("periodic", {})[str(rollout_id + 1)] = str(Path("periodic") / name)
     early_count = state.get("retain_early_completed_updates", 0)
     if rollout_id + 1 <= early_count:
         early_root = root / "early"
@@ -98,7 +107,7 @@ def publish_last(root, pending, rollout_id):
     return target
 
 
-def record_evaluation(root, rollout_id, score, questions):
+def record_evaluation(root, rollout_id, score, questions, metric="eval/gsm8k"):
     root = Path(root)
     if not math.isfinite(score):
         raise ValueError("Cannot select best using a nonfinite evaluation")
@@ -116,7 +125,7 @@ def record_evaluation(root, rollout_id, score, questions):
         "completed_updates": completed,
         "score": score,
         "questions": questions,
-        "metric": "eval/gsm8k",
+        "metric": metric,
     }
     state["latest_evaluation"] = evaluation
     # Initial evaluation has no corresponding trained checkpoint yet.
@@ -131,8 +140,9 @@ def record_evaluation(root, rollout_id, score, questions):
 
 
 def eval_log_hook(rollout_id, args, data, extra_metrics=None):
-    rewards = data["gsm8k"]["rewards"]
-    state = record_evaluation(args.save, rollout_id, sum(rewards) / len(rewards), len(rewards))
+    dataset = os.environ.get("TIM_EVAL_DATASET", "gsm8k")
+    rewards = data[dataset]["rewards"]
+    state = record_evaluation(args.save, rollout_id, sum(rewards) / len(rewards), len(rewards), "eval/" + dataset)
     evaluation = state["latest_evaluation"]
     completed = evaluation["completed_updates"]
     # Dedicated tags use the model's completed-update axis, preserving initial0
@@ -140,16 +150,16 @@ def eval_log_hook(rollout_id, args, data, extra_metrics=None):
     from slime.observability import logging_utils
 
     metrics = {
-        "eval_completed_updates/gsm8k": evaluation["score"],
+        "eval_completed_updates/" + dataset: evaluation["score"],
         "eval_completed_updates/questions": len(rewards),
         "eval_completed_updates/step": completed,
     }
-    if samples := data["gsm8k"].get("samples"):
+    if samples := data[dataset].get("samples"):
         metrics["eval_completed_updates/response_len/mean"] = sum(
             sample.effective_response_length for sample in samples
         ) / len(samples)
-    if "truncated" in data["gsm8k"]:
-        truncated = data["gsm8k"]["truncated"]
+    if "truncated" in data[dataset]:
+        truncated = data[dataset]["truncated"]
         metrics["eval_completed_updates/truncated_ratio"] = sum(truncated) / len(truncated)
     logging_utils.log(args, metrics, step_key="eval_completed_updates/step")
     row = dict(evaluation, metrics=metrics, recorded_at_utc=datetime.now(timezone.utc).isoformat())
@@ -200,6 +210,11 @@ def save_last(args, rollout_id, actor_model, critic_model, rollout_manager, **kw
         args.save = str(pending)
         actor_model.args.save = str(pending)
         native_save(args, rollout_id, actor_model, critic_model, rollout_manager, **kwargs)
+        if os.environ.get("TIM_MATRIX_OBSERVATION"):
+            from slime_plugins.tim.shadow.archive import save_replay_state, check_checkpoint
+            actor, = handlers
+            ray.get(actor.__ray_call__.remote(save_replay_state, str(pending), rollout_id))
+            check_checkpoint(pending, rollout_id)
         return publish_last(root, pending, rollout_id)
     finally:
         args.save = actor_model.args.save = previous

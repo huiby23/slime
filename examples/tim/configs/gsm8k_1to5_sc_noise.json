@@ -1,0 +1,5 @@
+{
+  "extends": "gsm8k_1to5_fixed_noise.json",
+  "name": "gsm8k_1to5_sc_noise",
+  "score_centering": {"enabled": true, "top_k": 128}
+}

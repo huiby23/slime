@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""CPU-only immutable eta=Z*initial_weight bank for fixed additive sampler noise.
+"""CPU-only immutable Gaussian bank for fixed additive sampler noise.
 
-Generate one relative perturbation from the initial local weights. Store its
-unscaled FP32 base so a runtime sigma changes only its fixed amplitude,
-without using updated weights or changing any global RNG stream.
+Store an unscaled FP32 base for either isotropic additive noise (the paper's
+Section 5.2) or the legacy relative-initial-weight experiment. A runtime sigma
+changes only its fixed amplitude, without changing any global RNG stream.
 """
 
 import argparse
@@ -63,13 +63,16 @@ def tensor_seed(seed, canonical_name):
     return int.from_bytes(value[:8], "big") & ((1 << 63) - 1)
 
 
-def make_eta(initial, seed, canonical_name):
+def make_eta(initial, seed, canonical_name, distribution="relative_initial"):
     if initial.device.type != "cpu" or not initial.is_floating_point():
         raise ValueError("Noise-bank input must be a floating-point CPU tensor")
     generator = torch.Generator(device="cpu")
     generator.manual_seed(tensor_seed(seed, canonical_name))
     eta = torch.randn(initial.shape, dtype=torch.float32, device="cpu", generator=generator)
-    eta.mul_(initial.to(dtype=torch.float32))
+    if distribution == "relative_initial":
+        eta.mul_(initial.to(dtype=torch.float32))
+    elif distribution != "isotropic":
+        raise ValueError("Unknown noise distribution: " + str(distribution))
     return eta
 
 
@@ -129,7 +132,7 @@ def source_identity(model):
     )
 
 
-def verify_bank(output, source, seed):
+def verify_bank(output, source, seed, distribution="relative_initial"):
     expected = set(source["expected_canonical_names"])
     manifest_path = output / "manifest.json"
     manifest = json.loads(manifest_path.read_text())
@@ -141,6 +144,7 @@ def verify_bank(output, source, seed):
         or manifest.get("raw_tensor_count") not in (len(expected), len(expected) + 1)
         or manifest.get("canonical_tensor_count") != len(expected)
         or manifest.get("source_alias_equalityverified") is not True
+        or manifest.get("noise_distribution", "relative_initial") != distribution
     ):
         raise ValueError("Existing bank has an invalid/incompatible manifest")
     for key in ("config_sha256", "safetensors_files"):
@@ -174,7 +178,9 @@ def verify_bank(output, source, seed):
     return manifest
 
 
-def prepare(model, output, seed):
+def prepare(model, output, seed, distribution="relative_initial"):
+    if distribution not in ("relative_initial", "isotropic"):
+        raise ValueError("Unknown noise distribution: " + str(distribution))
     if torch.cuda.is_initialized():
         raise RuntimeError("Noise-bank preparation must not initialize CUDA")
     random_state = torch.get_rng_state().clone()
@@ -184,7 +190,7 @@ def prepare(model, output, seed):
     with (output.parent / ("." + output.name + ".lock")).open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if (output / "manifest.json").exists():
-            manifest = verify_bank(output, source, seed)
+            manifest = verify_bank(output, source, seed, distribution)
             reused = True
         else:
             if output.exists():
@@ -218,7 +224,7 @@ def prepare(model, output, seed):
                 entries = {}
                 for index, name in enumerate(sorted(set(locations) - set(ALIASES))):
                     initial = handles[locations[name]].get_tensor(name).contiguous()
-                    eta = make_eta(initial, seed, name)
+                    eta = make_eta(initial, seed, name, distribution)
                     relative = "tensors/" + hashlib.sha256(name.encode()).hexdigest() + ".pt"
                     path = pending / relative
                     source_stats, eta_stats = tensor_stats(initial), tensor_stats(eta)
@@ -260,20 +266,23 @@ def prepare(model, output, seed):
                 passed=True,
                 seed=seed,
                 created_at_utc=datetime.now(timezone.utc).isoformat(),
+                generation_torch_version=torch.__version__,
                 source=source,
                 raw_tensor_count=len(locations),
                 canonical_tensor_count=len(expected),
                 elementcount=sum(x["numel"] for x in entries.values()),
                 source_alias_equalityverified=True,
                 canonical_aliases=ALIASES,
-                formula="eta_i = Z_i * W_initial_i; delta_i = sigma * eta_i; sampler_t = trainer_t + delta_i",
+                noise_distribution=distribution,
+                formula=("eta_i = Z_i" if distribution == "isotropic" else "eta_i = Z_i * W_initial_i")
+                + "; delta_i = sigma * eta_i; sampler_t = trainer_t + delta_i",
                 distribution="Independent standard normal elements, separate CPU generator per canonical name",
                 tensor_seed_derivation='SHA256(str(seed)+":"+canonical_name), first8bytes bigendian masked to63bits',
                 global_cpu_rng_unchanged=True,
                 cuda_initialized=False,
                 scale_with_current_weights=False,
                 accumulate_across_syncs=False,
-                protocol_note="One name-keyed relative Gaussian offset from initial weights; sigma is applied once by each runtime bank.",
+                protocol_note="One name-keyed fixed Gaussian bank; sigma is applied once by each runtime bank.",
                 tensors=entries,
             )
             atomic_json(pending / "manifest.json", manifest)
@@ -288,6 +297,7 @@ def prepare(model, output, seed):
         output=str(output),
         manifest_sha256=sha_file(output / "manifest.json"),
         seed=seed,
+        noise_distribution=distribution,
         canonical_tensor_count=manifest["canonical_tensor_count"],
         elementcount=manifest["elementcount"],
         global_cpu_rng_unchanged=True,
@@ -304,12 +314,13 @@ def main():
         "--sigma", type=float, default=0.05, help="Runtime scale; the immutable bank stores unscaled eta"
     )
     parser.add_argument("--seed", type=int, default=20261030)
+    parser.add_argument("--distribution", choices=("relative_initial", "isotropic"), default="relative_initial")
     args = parser.parse_args()
     if not 0 <= args.seed < 2**63:
         parser.error("--seed must be a nonnegative63-bit integer")
     if not math.isfinite(args.sigma) or not 0 <= args.sigma <= 1:
         parser.error("--sigma must be finite and between 0 and 1")
-    result = prepare(args.model.resolve(strict=True), args.output.resolve(), args.seed)
+    result = prepare(args.model.resolve(strict=True), args.output.resolve(), args.seed, args.distribution)
     result["runtime_scale"] = args.sigma
     result["runtime_manifest"] = str(args.output.resolve() / "manifest.json")
     print(json.dumps(result), flush=True)

@@ -64,11 +64,22 @@ def check_datasets(config, train_path, eval_path):
         raise ValueError("Dataset contains duplicate prompts")
     if train_prompts & eval_prompts:
         raise ValueError("Training/evaluation prompt overlap")
-    train_indices = {item.get("metadata", {}).get("source_index") for item in train} - {None}
-    eval_indices = {item.get("metadata", {}).get("source_index") for item in evaluation} - {None}
+    def source_indices(data):
+        result = set()
+        for item in data:
+            metadata = item.get("metadata", {})
+            index = metadata.get("source_index")
+            if index is not None:
+                source = metadata.get("source", "")
+                if policy["dataset"] == "math" and not source:
+                    raise ValueError("MATH split-local source_index requires an explicit source namespace")
+                result.add((source, index))
+        return result
+
+    train_indices, eval_indices = source_indices(train), source_indices(evaluation)
     if train_indices & eval_indices:
         raise ValueError("Training/evaluation source-index overlap")
-    for item in train:
+    for item in train if policy["screening"] == "correct_count" else ():
         metadata = item.get("metadata", {})
         count = metadata.get("screen_correct_count")
         if (
@@ -84,7 +95,7 @@ def check_datasets(config, train_path, eval_path):
         "train_sha256": sha(train_path),
         "eval_sha256": sha(eval_path),
         "screening": policy,
-        "screening_applies_to": "training_only",
+        "screening_applies_to": "training_only" if policy["screening"] == "correct_count" else "none",
         "evaluation_is_not_difficulty_filtered": True,
     }
 
@@ -150,7 +161,7 @@ def safe_extract(stream, destination):
     stream.extractall(destination)
 
 
-def copy_sources(output, source_repo, commit):
+def copy_sources(output, source_repo, commit, shadow=False):
     """Archive the selected commit, then overlay only explicit research packages."""
     destination = output / "sources"
     destination.mkdir()
@@ -162,12 +173,14 @@ def copy_sources(output, source_repo, commit):
     with tarfile.open(archive) as stream:
         safe_extract(stream, pinned)
     archive.unlink()
+    if shadow:
+        subprocess.run(["git", "apply", str(Path(__file__).with_name("shadow.patch").resolve())], cwd=pinned, check=True)
     extensions = destination / "extensions/slime_plugins"
     extensions.mkdir(parents=True)
     (extensions / "__init__.py").write_text(
         "from pkgutil import extend_path\n__path__ = extend_path(__path__, __name__)\n"
     )
-    for package in ("tim", "nvfp4_sim"):
+    for package in ("tim", "nvfp4_sim", "int8_sim"):
         shutil.copytree(
             REPO / "slime_plugins" / package,
             extensions / package,
@@ -180,7 +193,7 @@ def copy_sources(output, source_repo, commit):
 
 
 def check_output_location(output, model, noise=None):
-    roots = [Path(__file__).parent, REPO / "slime_plugins/tim", REPO / "slime_plugins/nvfp4_sim", REPO / ".git", model]
+    roots = [Path(__file__).parent, REPO / "slime_plugins/tim", REPO / "slime_plugins/nvfp4_sim", REPO / "slime_plugins/int8_sim", REPO / ".git", model]
     if noise is not None:
         roots.append(noise)
     for root in roots:
@@ -208,6 +221,8 @@ def cpu_driver_library():
 
 def make_plan(args):
     config = load_config(args.config, args.set)
+    if args.enable_deterministic_inference:
+        config["enable_deterministic_inference"] = True
     source_repo = Path(args.slime_repo).resolve()
     commit = git(source_repo, "rev-parse", config["runtime"]["slime_commit"] + "^{commit}")
     model = Path(args.model_path).resolve(strict=True)
@@ -222,12 +237,20 @@ def make_plan(args):
     if any(not (item.isdigit() or item.startswith("GPU-")) for item in devices):
         raise ValueError("Use physical GPU indices or GPU UUIDs")
     noise = None
+    noise_identity = None
     if config["rollout"]["precision"] == "fixed_noise":
         if not args.noise_bank:
             raise ValueError("Fixed-noise mode requires a separately prepared --noise-bank directory")
         noise = Path(args.noise_bank).resolve(strict=True)
         if "," in str(noise) or not (noise / "manifest.json").is_file():
             raise ValueError("Invalid noise bank path")
+        noise_manifest = json.loads((noise / "manifest.json").read_text())
+        if (noise_manifest.get("passed") is not True
+                or noise_manifest.get("seed") != config["noise"]["seed"]
+                or noise_manifest.get("noise_distribution", "relative_initial") != config["noise"]["distribution"]):
+            raise ValueError("Noise bank does not match the configured seed/distribution")
+        noise_identity = dict(manifest_sha256=sha(noise / "manifest.json"),
+                              seed=config["noise"]["seed"], distribution=config["noise"]["distribution"])
     elif args.noise_bank:
         raise ValueError("--noise-bank is only valid for fixed-noise rollout")
     check_output_location(output, model, noise)
@@ -253,6 +276,7 @@ def make_plan(args):
         "environment": runtime_environment(config, inside),
         "fresh_initialization": True,
         "historical_resume": False,
+        "noise_identity": noise_identity,
     }
 
 
@@ -260,18 +284,20 @@ def prepare(args, plan):
     output = Path(plan["paths"]["output"])
     if output.exists() and any(output.iterdir()):
         raise FileExistsError("Use a fresh output directory; previous artifacts are immutable")
+    # Resolve the existing image before writing a partially prepared bundle.
+    image = plan["config"]["runtime"]["image"]
+    image_id = subprocess.check_output(
+        ["docker", "image", "inspect", image, "--format", "{{.Id}}"], text=True
+    ).strip()
     output.mkdir(parents=True, exist_ok=True)
     plan["created_at_utc"] = datetime.now(timezone.utc).isoformat()
     plan["model"] = check_model(Path(plan["paths"]["model"]))
-    plan["source_files_sha256"] = copy_sources(output, Path(args.slime_repo), plan["slime_commit"])
+    plan["source_files_sha256"] = copy_sources(output, Path(args.slime_repo), plan["slime_commit"], plan["config"].get("shadow_observation", False))
     plan["source_bundle_sha256"] = hashlib.sha256(
         json.dumps(plan["source_files_sha256"], sort_keys=True).encode()
     ).hexdigest()
-    image = plan["config"]["runtime"]["image"]
     # Inspect never pulls. Persist the immutable local ID used for both phases.
-    plan["image_id"] = subprocess.check_output(
-        ["docker", "image", "inspect", image, "--format", "{{.Id}}"], text=True
-    ).strip()
+    plan["image_id"] = image_id
     write_json(output / "resolved-config.json", plan)
     write_json(
         output / "mismatch.json",
@@ -309,15 +335,20 @@ def verify_prepared(plan):
         raise RuntimeError("Dataset changed after preparation")
     if check_model(Path(plan["paths"]["model"])) != plan["model"]:
         raise RuntimeError("Model assets changed after preparation")
+    if plan.get("noise_identity") is not None:
+        manifest = Path(plan["paths"]["noise_bank"]) / "manifest.json"
+        if sha(manifest) != plan["noise_identity"]["manifest_sha256"]:
+            raise RuntimeError("Noise bank manifest changed after preparation")
 
 
-def idle_gpu_uuids(devices):
+def idle_gpu_uuids(devices, *, skip_busy_check=False):
+    """Resolve GPU UUIDs; bypass only occupancy checks when explicitly requested."""
     text = subprocess.check_output(
         ["nvidia-smi", "--query-gpu=index,uuid,memory.used,utilization.gpu", "--format=csv,noheader,nounits"],
         text=True,
     )
     gpu_rows = [tuple(part.strip() for part in line.split(",")) for line in text.splitlines()]
-    active = subprocess.check_output(
+    active = [] if skip_busy_check else subprocess.check_output(
         ["nvidia-smi", "--query-compute-apps=gpu_uuid", "--format=csv,noheader"], text=True
     ).splitlines()
     selected = []
@@ -326,7 +357,9 @@ def idle_gpu_uuids(devices):
         if len(matches) != 1:
             raise ValueError("GPU not found: " + device)
         index, uuid, memory, utilization = matches[0]
-        if uuid in {item.strip() for item in active} or int(memory) > 64 or int(utilization) != 0:
+        if not skip_busy_check and (
+            uuid in {item.strip() for item in active} or int(memory) > 64 or int(utilization) != 0
+        ):
             raise RuntimeError("Selected GPU is busy; no experiment started: " + index)
         selected.append(uuid)
     if len(selected) != len(set(selected)):
@@ -378,7 +411,7 @@ def docker_command(plan, action):
     for key, value in plan["environment"].items():
         command.extend(["--env", key + "=" + value])
     if action == "preflight":
-        command.extend(["--network", "none", "--env", "CUDA_VISIBLE_DEVICES=", "--env", "NVIDIA_VISIBLE_DEVICES=void"])
+        command.extend(["--runtime", "runc", "--network", "none", "--env", "CUDA_VISIBLE_DEVICES=", "--env", "NVIDIA_VISIBLE_DEVICES=void"])
     else:
         if not plan["gpus"]:
             raise ValueError("train requires --gpus")
@@ -395,6 +428,8 @@ def main():
     parser.add_argument("action", choices=("plan", "prepare", "preflight", "train"))
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--set", action="append", default=[], metavar="SECTION.KEY=JSON_VALUE")
+    parser.add_argument("--enable-deterministic-inference", action="store_true",
+                        help="Enable SGLang deterministic inference and Slime per-response sampling seeds")
     parser.add_argument("--model-path", required=True, type=Path)
     parser.add_argument("--train-data", required=True, type=Path)
     parser.add_argument("--eval-data", required=True, type=Path)
@@ -403,8 +438,14 @@ def main():
         "--slime-repo", default=REPO, type=Path, help="Git repository containing the pinned Slime commit"
     )
     parser.add_argument("--noise-bank", type=Path)
-    parser.add_argument("--gpus", default="", help="Physical GPU indices or UUIDs; train requires idle devices")
+    parser.add_argument("--gpus", default="", help="Physical GPU indices or UUIDs; train checks idleness by default")
+    parser.add_argument(
+        "--skip-gpu-busy-check", action="store_true",
+        help="Train only: skip GPU process, memory-use and utilization checks; still resolve and validate GPUs",
+    )
     args = parser.parse_args()
+    if args.skip_gpu_busy_check and args.action != "train":
+        parser.error("--skip-gpu-busy-check is only valid for train")
     plan = make_plan(args)
     if args.action == "plan":
         print(json.dumps(plan, ensure_ascii=False, indent=2))
@@ -429,12 +470,13 @@ def main():
     if args.action == "train":
         if not args.gpus:
             parser.error("train requires --gpus")
-        selected = idle_gpu_uuids(plan["gpus"])
+        selected = idle_gpu_uuids(plan["gpus"], skip_busy_check=args.skip_gpu_busy_check)
         plan["gpus"] = selected
         write_json(
             Path(plan["paths"]["output"]) / "launch.json",
             dict(
                 gpu_uuids=selected,
+                gpu_busy_check_skipped=args.skip_gpu_busy_check,
                 image_id=plan["image_id"],
                 source_bundle_sha256=plan["source_bundle_sha256"],
                 command=docker_command(plan, "train"),

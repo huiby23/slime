@@ -58,6 +58,62 @@ def dataset(path, records):
 
 
 class ConfigurationTests(unittest.TestCase):
+    def test_sc_top128_preserves_old_presets_and_changes_only_sc_controls(self):
+        for arm, baseline in [('bf16', 'gsm8k_1to5_bf16'), ('int8', 'gsm8k_1to5_int8_rollout'),
+                              ('noise', 'gsm8k_1to5_fixed_noise')]:
+            before, after = preset(baseline), preset('gsm8k_1to5_sc_' + arm)
+            expected = copy.deepcopy(before)
+            expected.update(name=after['name'], score_centering={'enabled': True, 'top_k': 128})
+            self.assertEqual(after, expected)
+            self.assertNotIn('score_centering', before)
+            opts = options(protocol.native_command(after))
+            self.assertIn('--use-score-centering', opts)
+            self.assertEqual(opts['--score-centering-top-k'], '128')
+            self.assertEqual(opts['--pg-loss-type'], 'reinforce')
+            self.assertNotIn('--get-mismatch-metrics', opts)
+            self.assertNotIn('--custom-tis-function-path', opts)
+            self.assertNotIn('--use-tis', opts)
+            self.assertNotIn('--use-rollout-logprobs', opts)
+            self.assertEqual(opts['--rollout-top-k'], '-1')
+            self.assertEqual(opts['--custom-megatron-before-train-step-hook-path'],
+                             'slime_plugins.tim.score_centering.audit.before_train_step')
+
+    def test_gsm8k_matrix_changes_sampler_only_and_uses_clean_bf16_eval(self):
+        base = preset('gsm8k_1to5_bf16')
+        command = options(protocol.native_command(base))
+        for name, mode in [('gsm8k_1to5_int8_rollout', 'int8_sim'), ('gsm8k_1to5_fixed_noise', 'fixed_noise')]:
+            config = preset(name)
+            expected = copy.deepcopy(base)
+            expected['name'] = name
+            expected['rollout']['precision'] = mode
+            self.assertEqual(config, expected)
+            self.assertEqual(config['trainer'], 'bf16')
+            self.assertEqual(config['evaluation']['precision'], 'bf16')
+            variant = options(protocol.native_command(config))
+            ignored = {'--tb-experiment-name', '--sglang-json-model-override-args', '--eval-function-path'}
+            self.assertEqual({k:v for k,v in command.items() if k not in ignored},
+                             {k:v for k,v in variant.items() if k not in ignored})
+            self.assertNotIn('--custom-model-provider-path', variant)
+            self.assertNotIn('INT8_TRAIN_AUDIT_PATH', protocol.runtime_environment(config))
+        self.assertEqual(base['data']['train_questions'], 2496)
+        self.assertEqual(base['data']['min_correct'], 1)
+        self.assertEqual(base['data']['max_correct'], 5)
+        self.assertEqual(command['--rollout-max-response-len'], '1024')
+        self.assertEqual(command['--num-rollout'], '300')
+        self.assertEqual(command['--lr'], '3e-06')
+
+    def test_relative_noise_changes_only_model_override(self):
+        relative = preset("gsm8k_1to5_fixed_noise")
+        original = copy.deepcopy(relative)
+        original["noise"]["distribution"] = "isotropic"
+        before, after = options(protocol.native_command(original)), options(protocol.native_command(relative))
+        override = json.loads(before.pop("--sglang-json-model-override-args"))
+        override["fixed_noise_distribution"] = "relative_initial"
+        self.assertEqual(override, json.loads(after.pop("--sglang-json-model-override-args")))
+        before.pop("--tb-experiment-name")
+        after.pop("--tb-experiment-name")
+        self.assertEqual(before, after)
+
     def test_final_update_requires_periodic_or_early_evaluation(self):
         config = preset()
         config["training"]["updates"] = 2
@@ -237,6 +293,19 @@ class DatasetTests(unittest.TestCase):
 
 
 class FrozenSourceAndMountTests(unittest.TestCase):
+    def test_busy_check_is_default_and_explicit_skip_keeps_device_validation(self):
+        report = "0, GPU-first, 8000, 90\n1, GPU-second, 0, 0\n"
+        with patch.object(runner.subprocess, "check_output", side_effect=[report, "GPU-first\n"]):
+            with self.assertRaisesRegex(RuntimeError, "busy"):
+                runner.idle_gpu_uuids(["0"])
+        with patch.object(runner.subprocess, "check_output", return_value=report) as query:
+            self.assertEqual(runner.idle_gpu_uuids(["0"], skip_busy_check=True), ["GPU-first"])
+            self.assertEqual(query.call_count, 1)  # No compute-process query in skip mode.
+        for devices, message in [(["9"], "not found"), (["0", "GPU-first"], "duplicate physical")]:
+            with patch.object(runner.subprocess, "check_output", return_value=report):
+                with self.subTest(devices=devices), self.assertRaisesRegex(ValueError, message):
+                    runner.idle_gpu_uuids(devices, skip_busy_check=True)
+
     def test_gpu_indices_and_uuid_aliases_cannot_double_allocate_one_device(self):
         report = "0, GPU-first, 0, 0\n1, GPU-second, 0, 0\n"
         with patch.object(runner.subprocess, "check_output", side_effect=[report, ""]):
@@ -391,6 +460,57 @@ class FrozenSourceAndMountTests(unittest.TestCase):
 
 
 class CompletionEvidenceTests(unittest.TestCase):
+    def test_sc_completion_requires_executed_finite_terms_for_every_update(self):
+        config = preset('gsm8k_1to5_sc_bf16')
+        config['training']['updates'] = 1
+        with tempfile.TemporaryDirectory() as temporary, patch.object(container_driver, 'ROOT', Path(temporary)):
+            plan = dict(config=config)
+            self.assertFalse(container_driver.score_centering_evidence(plan)['passed'])
+            row = dict(rollout_id=0, step_id=0, enabled=True, top_k=128, is_mode='none',
+                optimizer_success=True, finite=True, executed_term_calls=128, response_tokens=5000,
+                sampler_head_mass=.9, train_head_mass=.88)
+            path = Path(temporary)/'score-centering-audit.jsonl'
+            dataset(path, [row])
+            self.assertTrue(container_driver.score_centering_evidence(plan)['passed'])
+            for change in [dict(top_k=64),dict(finite=False),dict(executed_term_calls=0),dict(rollout_id=1)]:
+                dataset(path, [dict(row, **change)])
+                self.assertFalse(container_driver.score_centering_evidence(plan)['passed'])
+
+    def test_rollout_only_int8_requires_bf16_training_and_clean_final_eval(self):
+        config = preset('gsm8k_1to5_int8_rollout')
+        config['training']['updates'] = 1
+        with tempfile.TemporaryDirectory() as temporary, patch.object(container_driver, 'ROOT', Path(temporary)):
+            root = Path(temporary)
+            records = [dict(rollout_id=0, step_id=0, optimizer_success=True,
+                            precision='native_bf16', quantization_recipe_modules=0)]
+            dataset(root / 'optimizer-validation.jsonl', records)
+            marker = dict(rollout_id=0, completed=True, evaluation_precision='clean_bf16', restore_requested='int8')
+            dataset(root / 'int8-clean-evaluation.jsonl', [marker])
+            directory = root / 'int8-rollout-quantization.workers'
+            directory.mkdir()
+            worker = dict(backend='native', native_gemm_calls=113, installed_linears=113, expected_linears=113,
+                latest_executed_linears=0, latest_rebuilt_linears=0, latest_invalidated_linears=113,
+                cached_linears=0, mode='clean', cache_invalidations_verified=2, cache_rebuilds_verified=1,
+                loads_after_quantized_forward=1, load_weights_failures=0,
+                last_rebuilt_weight_generation=1, weight_generation=2,
+                clean_forward_calls=2, clean_mode_transitions=2, int8_mode_transitions=1)
+            path = directory / 'worker-1.json'
+            path.write_text(json.dumps(worker))
+            self.assertTrue(container_driver.int8_execution_evidence(dict(config=config))['passed'])
+            records[0]['quantization_recipe_modules'] = 113
+            dataset(root / 'optimizer-validation.jsonl', records)
+            self.assertFalse(container_driver.int8_execution_evidence(dict(config=config))['passed'])
+            records[0]['quantization_recipe_modules'] = 0
+            dataset(root / 'optimizer-validation.jsonl', records)
+            marker['completed'] = False
+            dataset(root / 'int8-clean-evaluation.jsonl', [marker])
+            self.assertFalse(container_driver.int8_execution_evidence(dict(config=config))['passed'])
+            marker['completed'] = True
+            dataset(root / 'int8-clean-evaluation.jsonl', [marker])
+            worker['cache_rebuilds_verified'] = 0
+            path.write_text(json.dumps(worker))
+            self.assertFalse(container_driver.int8_execution_evidence(dict(config=config))['passed'])
+
     def test_completion_requires_one_successful_record_for_every_update(self):
         records = [
             dict(rollout_id=index, step_id=0, optimizer_success=True, active_learning_step=False, global_grad_norm=0)

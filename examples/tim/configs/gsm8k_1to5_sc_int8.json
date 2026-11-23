@@ -1,0 +1,5 @@
+{
+  "extends": "gsm8k_1to5_int8_rollout.json",
+  "name": "gsm8k_1to5_sc_int8",
+  "score_centering": {"enabled": true, "top_k": 128}
+}

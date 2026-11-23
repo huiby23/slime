@@ -1,0 +1,5 @@
+{
+  "extends": "gsm8k_1to5_base.json",
+  "name": "gsm8k_1to5_fixed_noise",
+  "rollout": {"precision": "fixed_noise"}
+}

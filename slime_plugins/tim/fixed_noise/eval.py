@@ -28,6 +28,16 @@ def generate_rollout(args, rollout_id, data_source, evaluation=False):
     completed = False
     try:
         result = native_generate(args, rollout_id, data_source, evaluation=True)
+        if os.environ.get("TIM_SHADOW_OUTPUT"):
+            from slime_plugins.tim.shadow.probes import record_eval
+            _write_mode(control, "noisy", rollout_id)
+            noisy = native_generate(args, rollout_id, data_source, evaluation=True)
+            record_eval(args, rollout_id, result, noisy)
+        if os.environ.get("TIM_MATRIX_OBSERVATION"):
+            from slime_plugins.tim.shadow.archive import record_eval_answers
+            _write_mode(control, "noisy", rollout_id)
+            deployed = native_generate(args, rollout_id, data_source, evaluation=True)
+            record_eval_answers(args, rollout_id, result, deployed)
         completed = True
         return result
     finally:

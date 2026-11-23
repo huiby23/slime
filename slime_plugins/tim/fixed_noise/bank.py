@@ -33,7 +33,7 @@ def sample_stats(tensor, maximum=4096):
 
 
 class FixedNoiseBank:
-    def __init__(self, manifest_path, scale):
+    def __init__(self, manifest_path, scale, distribution=None):
         self.path = Path(manifest_path)
         self.manifest_sha256 = file_sha(self.path)
         self.manifest = json.loads(self.path.read_text())
@@ -41,6 +41,11 @@ class FixedNoiseBank:
             raise ValueError("Noise bank manifest must be a completed schema-version 1 bank")
         if self.manifest.get("source_alias_equalityverified") is not True:
             raise ValueError("Noise bank has not verified tied source aliases")
+        self.distribution = self.manifest.get("noise_distribution", "relative_initial")
+        if self.distribution not in ("relative_initial", "isotropic"):
+            raise ValueError("Unknown noise bank distribution")
+        if distribution is not None and self.distribution != distribution:
+            raise ValueError("Noise bank distribution does not match the experiment")
         seed = self.manifest.get("seed")
         if isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed < 2**63:
             raise ValueError("Noise bank seed must be a nonnegative 63-bit integer")

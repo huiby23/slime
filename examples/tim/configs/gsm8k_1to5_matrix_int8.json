@@ -1,0 +1,5 @@
+{
+  "extends": "gsm8k_1to5_int8_rollout.json",
+  "name": "gsm8k_1to5_matrix_int8",
+  "shadow_observation": "matrices"
+}

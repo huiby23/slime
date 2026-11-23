@@ -1,0 +1,6 @@
+{
+  "extends": "base.json",
+  "name": "bf16_lr3e6_300",
+  "training": {"updates": 300, "prompts": 16, "answers": 8},
+  "optimizer": {"lr": 3e-6}
+}

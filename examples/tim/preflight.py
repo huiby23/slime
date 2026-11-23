@@ -20,6 +20,7 @@ def validate(plan):
     sys.argv = ["tim-preflight"] + plan["training_command"][3:]
     args, _ = parse_args(return_restore_plan=True)
     config = plan["config"]
+    assert args.sglang_enable_deterministic_inference == config.get("enable_deterministic_inference", False)
     t, o, e = (config[k] for k in ("training", "optimizer", "evaluation"))
     assert args.bf16 and not args.fp8 and not args.fp4
     assert args.finetune and args.no_load_optim and args.no_load_rng and args.start_rollout_id == 0
@@ -32,8 +33,33 @@ def validate(plan):
     assert args.weight_decay == args.start_weight_decay == args.end_weight_decay == o["weight_decay"]
     assert args.adam_beta1 == o["beta1"] and args.adam_beta2 == o["beta2"]
     assert args.eval_interval == e["interval"] and not args.skip_eval_before_train
+    assert args.save_interval == t["save_interval"]
     assert not args.use_tis and not args.use_rs and not args.use_stateless_adam
-    assert not args.use_rollout_logprobs and args.get_mismatch_metrics
+    use_sc = config.get("score_centering", {}).get("enabled", False)
+    assert not args.use_rollout_logprobs and args.get_mismatch_metrics == (not use_sc)
+    assert args.use_score_centering == use_sc
+    sc_validation = None
+    if use_sc:
+        import hashlib
+        import importlib.util
+        from slime.utils.ppo_utils import get_pg_loss_type
+        from slime.utils.score_centering import score_centering_request, validate_score_centering_args
+        from slime_plugins.tim.score_centering.validation import validate_cpu
+        validate_score_centering_args(args)
+        assert args.score_centering_top_k == 128 and get_pg_loss_type(args) == "reinforce"
+        assert not args.custom_tis_function_path
+        assert score_centering_request(args, {}) == dict(return_logprob=True, top_logprobs_num=128)
+        sc_validation = validate_cpu()
+        from sglang.srt.managers.io_struct import GenerateReqInput
+        request = GenerateReqInput(input_ids=[1], sampling_params={"temperature": 1.0},
+                                   return_logprob=True, top_logprobs_num=128)
+        assert not request.return_text_in_logprobs
+        root = Path(importlib.util.find_spec("sglang").origin).parent
+        tokenizer = root / "srt/managers/tokenizer_manager.py"
+        source = tokenizer.read_text()
+        assert all(key in source for key in ("output_topk_token_ids", "output_topk_log_probs", "output_topk_shape"))
+        sc_validation["sampler_binary_api_source_sha256"] = hashlib.sha256(tokenizer.read_bytes()).hexdigest()
+        sc_validation["sampler_topk_request_constructed"] = True
     assert args.colocate == config["topology"]["colocate"] and not args.offload_train and not args.offload_rollout
     optimizer = OptimizerConfig(
         **{
@@ -48,6 +74,9 @@ def validate(plan):
     if config["trainer"] == "nvfp4_sim":
         assert args.custom_model_provider_path == "slime_plugins.nvfp4_sim.megatron.model_provider"
         assert callable(load_function(args.custom_model_provider_path))
+    elif config["trainer"] == "int8_sim":
+        assert args.custom_model_provider_path == "slime_plugins.int8_sim.megatron.model_provider"
+        assert callable(load_function(args.custom_model_provider_path))
     else:
         assert not args.custom_model_provider_path
     override = json.loads(args.sglang_json_model_override_args or "{}")
@@ -60,20 +89,53 @@ def validate(plan):
         assert override["nvfp4_sim_quantize_weights"] and override["nvfp4_sim_quantize_activations"]
         assert override["nvfp4_sim_weight_cache"] and override["nvfp4_sim_reference_arithmetic"]
         assert os.environ["SGLANG_EXTERNAL_MODEL_PACKAGE"] == "slime_plugins.tim.nvfp4_models"
+    elif mode == "int8_sim":
+        assert override["architectures"] == ["INT8SimQwen3ForCausalLM"]
+        assert override["int8_sim_backend"] == "native" and override["int8_sim_weight_cache"]
+        assert override["int8_sim_include_output_layer"]
+        assert os.environ["SGLANG_EXTERNAL_MODEL_PACKAGE"] == "slime_plugins.int8_sim.sglang_models"
+        assert os.environ["INT8_SIM_GEMM_BACKEND"] == "native"
+        from slime_plugins.int8_sim.sglang_models.qwen3 import INT8SimQwen3ForCausalLM
+        assert callable(INT8SimQwen3ForCausalLM)
+        if config["trainer"] == "bf16":
+            assert not os.environ.get("INT8_TRAIN_AUDIT_PATH")
+            assert args.eval_function_path == "slime_plugins.int8_sim.eval.generate_rollout"
+            assert override["int8_sim_control_path"] == "/output/int8-control.json"
+            assert callable(load_function(args.eval_function_path))
     else:
         from prepare_noise_bank import source_identity, verify_bank
 
         assert override["fixed_noise_scale"] == config["noise"]["sigma"]
         assert args.eval_function_path == "slime_plugins.tim.fixed_noise.eval.generate_rollout"
         assert os.environ["SGLANG_EXTERNAL_MODEL_PACKAGE"] == "slime_plugins.tim.fixed_noise.sglang_models"
-        bank = verify_bank(Path("/noise-bank"), source_identity(Path(args.hf_checkpoint)), config["noise"]["seed"])
+        bank = verify_bank(
+            Path("/noise-bank"), source_identity(Path(args.hf_checkpoint)),
+            config["noise"]["seed"], config["noise"]["distribution"],
+        )
         noise_validation = dict(
             passed=True,
             seed=bank["seed"],
             canonical_tensors=bank["canonical_tensor_count"],
             elementcount=bank["elementcount"],
             runtime_scale=config["noise"]["sigma"],
+            noise_distribution=bank.get("noise_distribution", "relative_initial"),
         )
+    shadow = None
+    if config.get("shadow_observation"):
+        from slime_plugins.tim.shadow.observe import cpu_checks
+        from slime_plugins.tim.shadow.probes import after_sync
+        assert callable(after_sync) and not args.use_score_centering
+        assert "observe.before_update" in Path("/runtime/slime/slime/backends/megatron_utils/model.py").read_text()
+        shadow = cpu_checks()
+        if config.get("shadow_observation") == "matrices":
+            from slime_plugins.tim.shadow import matrices
+            from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+            assert callable(DistributedOptimizer._get_model_param_range_map)
+            assert callable(load_function(args.custom_rollout_log_function_path))
+            assert args.score_centering_top_k == 128 and os.environ["TIM_MATRIX_OBSERVATION"] == mode
+            assert args.eval_interval == args.save_interval == int(os.environ["TIM_PIN_CHECKPOINT_INTERVAL"])
+            assert not e["early_updates"]
+            shadow.update(matrices.cpu_checks())
     from slime.observability.tensorboard_utils import SummaryWriter
 
     assert SummaryWriter is not None and args.use_tensorboard
@@ -82,6 +144,7 @@ def validate(plan):
     return dict(
         passed=True,
         gpu_jobs_launched=0,
+        enable_deterministic_inference=args.sglang_enable_deterministic_inference,
         cuda_initialized=False,
         source_bundle_sha256=plan["source_bundle_sha256"],
         image_id=plan["image_id"],
@@ -92,4 +155,6 @@ def validate(plan):
         protocol=protocol,
         dataset=plan["data"],
         noise_validation=noise_validation,
+        score_centering_validation=sc_validation,
+        shadow_cpu_checks=shadow,
     )

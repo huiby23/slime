@@ -1,0 +1,5 @@
+{
+  "extends": "gsm8k_1to5_fixed_noise.json",
+  "name": "gsm8k_1to5_matrix_noise",
+  "shadow_observation": "matrices"
+}

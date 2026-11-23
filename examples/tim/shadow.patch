@@ -1,0 +1,70 @@
+--- a/slime/rollout/sglang_rollout.py
++++ b/slime/rollout/sglang_rollout.py
+@@ -305,6 +305,9 @@
+ 
+     state = GenerateState(args)
+ 
++    if not evaluation:
++        args = copy.copy(args)
++        args.use_score_centering = True  # collect metadata only in the sampler
+     if evaluation and getattr(args, "use_score_centering", False):
+         args = copy.copy(args)
+         args.use_score_centering = False
+--- a/slime/data/batch_builder.py
++++ b/slime/data/batch_builder.py
+@@ -317,7 +317,7 @@
+         if samples[0].rollout_log_probs is not None:
+             train_data["rollout_log_probs"] = [sample.rollout_log_probs for sample in samples]
+ 
+-        if getattr(self.args, "use_score_centering", False):
++        if self.args.rollout_top_p == 1:  # shadow bundle captures top-k for every training sample
+             from slime.utils.score_centering import validate_sampler_top_p, validate_sampler_topk
+ 
+             for sample in samples:
+--- a/slime/backends/megatron_utils/model.py
++++ b/slime/backends/megatron_utils/model.py
+@@ -597,6 +597,7 @@
+                     "values",
+                     "advantages",
+                     "returns",
++                    "truncated",
+                     "rollout_log_probs",
+                     "rollout_topk_token_ids",
+                     "rollout_topk_log_probs",
+@@ -652,6 +653,13 @@
+ 
+     # Forward pass.
+     forward_backward_func = get_forward_backward_func()
++    from slime_plugins.tim.shadow import observe
++    observe.replay(args, model, optimizer, data_iterator, rollout_id, lambda iters, count: forward_backward_func(
++        forward_step_func=forward_step, data_iterator=iters, model=model,
++        num_microbatches=count, seq_length=args.seq_length,
++        micro_batch_size=args.micro_batch_size, decoder_seq_length=args.decoder_seq_length,
++        forward_only=False,
++    ))
+     losses_reduced = forward_backward_func(
+         forward_step_func=_wrap_forward_step_with_microbatch_pbar(forward_step, microbatch_pbar),
+         data_iterator=data_iterator,
+@@ -685,7 +693,9 @@
+ 
+     if valid_step:
+         # Update parameters.
++        observation = observe.before_update(args, model, optimizer)
+         update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
++        observe.after_update(args, observation, rollout_id, update_successful, grad_norm)
+ 
+         # Update learning rate. Use the per-step global_batch_size when dynamic
+         # batching is on so the scheduler's samples-seen counter tracks reality.
+--- a/train.py
++++ b/train.py
+@@ -88,6 +88,10 @@
+             ray.get(rollout_manager.onload_weights.remote())
+         was_paused = ray.get(rollout_manager.pause_rollout_admission.remote())
+         actor_model.update_weights()
++        import os
++        if not os.environ.get("TIM_MATRIX_OBSERVATION"):
++            from slime_plugins.tim.shadow.probes import after_sync
++            ray.get(actor_model._actor_handlers[0].__ray_call__.remote(after_sync, rollout_id))
+         # Final evaluation uses the synchronized engines directly. Keep training
+         # producers paused when no later rollout will consume their new work.
+         if rollout_id + 1 < args.num_rollout:

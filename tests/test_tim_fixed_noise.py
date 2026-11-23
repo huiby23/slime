@@ -195,6 +195,78 @@ class Tests(unittest.TestCase):
         self.assertTrue(torch.equal(initial, self.clean["model.embed_tokens.weight"]))
         self.assertTrue(torch.equal(prepare_bank.make_eta(initial * 2, 123, "model.embed_tokens.weight"), first * 2))
 
+    def test_paper_isotropic_noise_is_independent_of_weight_amplitude_and_global_rng(self):
+        zero = torch.zeros(512, 512, dtype=torch.bfloat16)
+        state = torch.get_rng_state().clone()
+        eta = prepare_bank.make_eta(zero, 20261110, "model.norm.weight", "isotropic")
+        changed = prepare_bank.make_eta(zero + 7, 20261110, "model.norm.weight", "isotropic")
+        self.assertTrue(torch.equal(eta, changed))
+        self.assertTrue(torch.equal(state, torch.get_rng_state()))
+        self.assertGreater(torch.count_nonzero(eta), 260000)
+        self.assertLess(abs(float(eta.mean())), 0.01)
+        self.assertLess(abs(float(eta.std()) - 1), 0.01)
+        self.assertLess(abs(float((eta * 0.02).std()) - 0.02), 0.0002)
+        self.assertFalse(torch.equal(eta, prepare_bank.make_eta(zero, 20261110, "other", "isotropic")))
+
+    def test_isotropic_bank_all_parameters_aliases_and_distribution_guard(self):
+        from safetensors.torch import save_file
+
+        model = self.root / "isotropic-model"
+        model.mkdir()
+        config = dict(model_type="qwen3", num_hidden_layers=1, tie_word_embeddings=True)
+        (model / "config.json").write_text(json.dumps(config))
+        # Include zero parameters: absolute noise must perturb them too.
+        tensors = {name: torch.zeros(2, 2, dtype=torch.bfloat16) for name in prepare_bank.expected_names(config)}
+        tensors["lm_head.weight"] = tensors["model.embed_tokens.weight"].clone()
+        save_file(tensors, str(model / "model.safetensors"))
+        output = self.root / "isotropic-bank"
+        report = prepare_bank.prepare(model, output, 19, "isotropic")
+        self.assertEqual(report["canonical_tensor_count"], 13)
+        self.assertFalse(report["cuda_initialized"])
+        bank = FixedNoiseBank(output / "manifest.json", 0.02, "isotropic")
+        for name, initial in tensors.items():
+            canonical = bank.canonical(name)
+            _, actual, _ = bank.transform(name, initial)
+            eta = prepare_bank.make_eta(initial, 19, canonical, "isotropic")
+            self.assertTrue(torch.equal(actual, (initial.float() + 0.02 * eta).bfloat16()))
+        with self.assertRaisesRegex(ValueError, "distribution"):
+            FixedNoiseBank(output / "manifest.json", 0.02, "relative_initial")
+        with self.assertRaisesRegex(ValueError, "incompatible"):
+            prepare_bank.prepare(model, output, 19, "relative_initial")
+        self.assertTrue(prepare_bank.prepare(model, output, 19, "isotropic")["reused"])
+
+    def test_paper_runtime_keeps_offset_across_sync_and_restores_clean_weights(self):
+        manifest = json.loads(self.manifest.read_text())
+        manifest["noise_distribution"] = "isotropic"
+        for name, entry in manifest["tensors"].items():
+            eta = prepare_bank.make_eta(self.clean[name], 23, name, "isotropic")
+            path = self.root / entry["file"]
+            torch.save(eta, path)
+            entry.update(sha256=file_sha(path), eta_tensor_sha256=tensor_sha(eta))
+        self.manifest.write_text(json.dumps(manifest))
+        cfg = types.SimpleNamespace(
+            fixed_noise_bank_manifest=str(self.manifest), fixed_noise_scale=0.02,
+            fixed_noise_distribution="isotropic", fixed_noise_audit_path=str(self.root / "paper/noise-audit.json"),
+            num_hidden_layers=0, tie_word_embeddings=True,
+        )
+        model = FixedNoiseQwen3ForCausalLM(cfg)
+        for step in range(3):
+            fresh = {name: (tensor.float() + step).bfloat16() for name, tensor in self.clean.items()}
+            untouched = {name: value.clone() for name, value in fresh.items()}
+            model.load_weights(list(fresh.items()))
+            expected = torch.cat([
+                (value.float() + 0.02 * prepare_bank.make_eta(value, 23, name, "isotropic")).bfloat16().flatten()
+                for name, value in fresh.items()
+            ])
+            self.assertTrue(torch.equal(model.forward(), expected))
+            model._switch_mode("clean")
+            self.assertTrue(torch.equal(torch.cat([p.detach().flatten() for p in model.parameters()]),
+                                        torch.cat([p.flatten() for p in fresh.values()])))
+            model._switch_mode("noisy")
+            self.assertTrue(torch.equal(model.forward(), expected))
+            self.assertTrue(all(torch.equal(fresh[name], untouched[name]) for name in fresh))
+        self.assertEqual(model._fixed_noise_state["input_untouched_failures"], 0)
+
     def test_seed_is_configurable_and_zero_sigma_is_exact_control(self):
         manifest = json.loads(self.manifest.read_text())
         manifest["seed"] = 1234

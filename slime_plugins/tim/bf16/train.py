@@ -24,11 +24,14 @@ def runtime_protocol_check(args, source_path=None):
     """
     early = _configured_count("TIM_EARLY_EVAL_UPDATES")
     retain = _configured_count("TIM_RETAIN_EARLY_CHECKPOINTS")
-    assert args.save_interval == 1 and not args.async_save
+    assert args.save_interval > 0 and not args.async_save
+    assert args.eval_interval is None or args.eval_interval % args.save_interval == 0
     assert not args.no_save_optim and not args.no_save_rng
     assert 0 <= early <= args.num_rollout
     assert 0 <= retain <= args.num_rollout
     assert retain >= early, "Early evaluated checkpoints must remain available"
+    if early:
+        assert args.save_interval == 1, "Early evaluations require complete early checkpoints"
     if early:
         assert args.eval_interval is not None and args.eval_interval > 0
         assert not args.skip_eval_before_train, "The early curve includes original W0"

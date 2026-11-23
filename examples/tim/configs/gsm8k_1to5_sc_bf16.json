@@ -1,0 +1,5 @@
+{
+  "extends": "gsm8k_1to5_bf16.json",
+  "name": "gsm8k_1to5_sc_bf16",
+  "score_centering": {"enabled": true, "top_k": 128}
+}

@@ -19,7 +19,10 @@ class FixedNoiseQwen3ForCausalLM(Qwen3ForCausalLM):
             raise ValueError("Fixed-noise baseline requires TP=PP=1")
         if self.quant_config is not None:
             raise ValueError("Fixed-noise experiment requires unquantized BF16 inference")
-        self._fixed_noise_bank = FixedNoiseBank(config.fixed_noise_bank_manifest, config.fixed_noise_scale)
+        self._fixed_noise_bank = FixedNoiseBank(
+            config.fixed_noise_bank_manifest, config.fixed_noise_scale,
+            getattr(config, "fixed_noise_distribution", "relative_initial"),
+        )
         self._fixed_noise_expected = config.num_hidden_layers * 11 + 2
         if len(self._fixed_noise_bank.entries) != self._fixed_noise_expected:
             raise ValueError("Unexpected Qwen3 logical parameter coverage in noise bank")
@@ -63,6 +66,7 @@ class FixedNoiseQwen3ForCausalLM(Qwen3ForCausalLM):
             model_class=type(self).__name__,
             scale=bank.scale,
             noise_seed=bank.manifest["seed"],
+            noise_distribution=bank.distribution,
             bank_manifest_sha256=bank.manifest_sha256,
             expected_canonical_tensors=self._fixed_noise_expected,
             logical_tensors_seen=len(bank.records),
@@ -167,6 +171,9 @@ class FixedNoiseQwen3ForCausalLM(Qwen3ForCausalLM):
     def forward(self, *args, **kwargs):
         self._switch_mode(self._control_mode())
         result = super().forward(*args, **kwargs)
+        if os.environ.get("TIM_SHADOW_OUTPUT"):
+            from slime_plugins.tim.shadow.probes import capture_forward
+            capture_forward(result, args, kwargs)
         mode = self._fixed_noise_mode
         self._fixed_noise_state[mode + "_forward_calls"] += 1
         if mode == "noisy" and self._fixed_noise_pending_forward:

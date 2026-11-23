@@ -67,6 +67,98 @@ def complete_optimizer_records(records, updates):
     )
 
 
+def score_centering_evidence(plan):
+    if not plan["config"].get("score_centering", {}).get("enabled", False):
+        return None
+    path = ROOT / "score-centering-audit.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()] if path.exists() else []
+    expected = plan["config"]["training"]["updates"]
+    passed = len(rows) == expected and sorted(row.get("rollout_id", -1) for row in rows) == list(range(expected)) and all(
+        row.get("step_id") == 0 and row.get("enabled") is True and row.get("top_k") == 128
+        and row.get("is_mode") == "none" and row.get("optimizer_success") and row.get("finite")
+        and row.get("executed_term_calls", 0) > 0 and row.get("response_tokens", 0) > 0
+        and 0 <= row.get("sampler_head_mass", -1) <= 1.0001
+        and 0 <= row.get("train_head_mass", -1) <= 1.0001
+        for row in rows
+    )
+    return dict(passed=passed, records=len(rows), expected_updates=expected, top_k=128,
+                scope="Executed native SC correction terms; not convergence evidence")
+
+
+def int8_execution_evidence(plan):
+    """Require the declared trainer arithmetic and refreshed INT8 sampler weights."""
+    config = plan["config"]
+    if config["trainer"] != "int8_sim" and config["rollout"]["precision"] != "int8_sim":
+        return None
+    training_path = ROOT / "int8-training-audit.jsonl"
+    training = []
+    if training_path.exists():
+        with training_path.open() as stream:
+            training = [row for line in stream if line.strip()
+                        if (row := json.loads(line)).get("event") == "optimizer_step"]
+    expected = config["training"]["updates"]
+    training_passed = config["trainer"] != "int8_sim" or (
+        len(training) == expected
+        and sorted(row.get("rollout_id", -1) for row in training) == list(range(expected))
+        and all(row.get("backend") == "native" and row.get("quantized_linears") == 113 and row.get("step_id") == 0
+                and row.get("optimizer_success")
+                and all(row.get("step_counters", {}).get(key, 0) > 0 for key in ("fprop", "dgrad", "wgrad"))
+                for row in training)
+    )
+    clean_evaluation_passed = True
+    if config["trainer"] == "bf16":
+        bf16_records = optimizer_records()
+        training_passed = complete_optimizer_records(bf16_records, expected) and all(
+            row.get("precision") == "native_bf16" and row.get("quantization_recipe_modules") == 0
+            for row in bf16_records
+        ) and not training
+        path = ROOT / "int8-clean-evaluation.jsonl"
+        evaluations = [json.loads(line) for line in path.read_text().splitlines() if line.strip()] if path.exists() else []
+        clean_evaluation_passed = bool(evaluations) and all(
+            row.get("completed") and row.get("evaluation_precision") == "clean_bf16"
+            and row.get("restore_requested") == "int8" for row in evaluations
+        ) and evaluations[-1].get("rollout_id") == expected - 1
+    workers = [json.loads(path.read_text()) for path in
+               sorted((ROOT / "int8-rollout-quantization.workers").glob("worker-*.json"))]
+    def refreshed_or_final_clean(row):
+        refreshed = (
+            row.get("latest_executed_linears") == row.get("latest_rebuilt_linears") == 113
+            and row.get("last_rebuilt_weight_generation") == row.get("weight_generation")
+        )
+        # The final optimizer update is synced and evaluated in BF16; there is
+        # intentionally no fabricated INT8 request after the last evaluation.
+        final_clean = (
+            config["trainer"] == "bf16" and clean_evaluation_passed and row.get("mode") == "clean"
+            and row.get("latest_executed_linears") == row.get("latest_rebuilt_linears") == 0
+            and row.get("latest_invalidated_linears") == 113 and row.get("cached_linears") == 0
+            and row.get("cache_rebuilds_verified", 0) >= expected
+            and 0 <= row.get("last_rebuilt_weight_generation", -1) < row.get("weight_generation", 0)
+        )
+        return refreshed or final_clean
+
+    rollout_passed = len(workers) == config["topology"]["sampler_replicas"] and all(
+        row.get("backend") == "native" and row.get("native_gemm_calls", 0) > 0
+        and row.get("installed_linears") == row.get("expected_linears") == 113
+        and refreshed_or_final_clean(row)
+        and row.get("cache_invalidations_verified", 0) > 0
+        and row.get("cache_rebuilds_verified", 0) > 0
+        and row.get("loads_after_quantized_forward", 0) > 0
+        and row.get("load_weights_failures") == 0
+        for row in workers
+    )
+    if config["trainer"] == "bf16":
+        clean_evaluation_passed = clean_evaluation_passed and bool(workers) and all(
+            row.get("clean_forward_calls", 0) > 0 and row.get("clean_mode_transitions", 0) > 0
+            and row.get("int8_mode_transitions", 0) > 0 for row in workers
+        )
+    return dict(passed=training_passed and rollout_passed and clean_evaluation_passed, training_passed=training_passed,
+                rollout_passed=rollout_passed, training_records=len(training), sampler_workers=len(workers),
+                clean_evaluation_passed=clean_evaluation_passed,
+                training_precision=config["trainer"], evaluation_precision=config["evaluation"]["precision"],
+                native_kernel="sgl_kernel.int8_scaled_mm", covered_linears=113,
+                scope="Executed quantized GEMMs and post-sync cache refresh; not convergence evidence")
+
+
 def main(action):
     plan = json.loads((ROOT / "resolved-config.json").read_text())
     if action not in ("preflight", "train"):
@@ -130,14 +222,25 @@ def main(action):
                 evaluations = [json.loads(line) for line in stream if line.strip()]
             final_eval = bool(evaluations) and evaluations[-1]["completed_updates"] == record["planned_updates"]
         complete_records = complete_optimizer_records(optimizer_records(), record["planned_updates"])
-        passed = code == 0 and complete_records and record["finite_optimizer_records"] and final_eval
+        int8_evidence = int8_execution_evidence(plan)
+        sc_evidence = score_centering_evidence(plan)
+        passed = (code == 0 and complete_records and record["finite_optimizer_records"] and final_eval
+                  and (int8_evidence is None or int8_evidence["passed"])
+                  and (sc_evidence is None or sc_evidence["passed"]))
+        matrix_evidence = None
+        if passed and plan["config"].get("shadow_observation") == "matrices":
+            from slime_plugins.tim.shadow.archive import check_run
+            matrix_evidence = check_run(ROOT, plan["config"])
         write(
             ROOT / "training-validation.json",
             dict(
                 passed=passed,
                 execution=record,
+                matrix_evidence=matrix_evidence,
                 complete_optimizer_records=complete_records,
                 final_evaluation_present=final_eval,
+                int8_execution_evidence=int8_evidence,
+                score_centering_execution_evidence=sc_evidence,
                 scope="Runtime completion/finite updates, not evidence of accuracy or convergence",
             ),
         )
