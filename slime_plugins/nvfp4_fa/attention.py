@@ -62,6 +62,7 @@ def values(slabs):
 
 
 class NVFP4Operands:
+    vector = staticmethod(bf)
     block = BLOCK
     rows = staticmethod(rows)
     values = staticmethod(values)
@@ -105,7 +106,7 @@ def _validate(q, k, v):
     if any(x.device != q.device or x.dtype != torch.bfloat16 for x in (q, k, v)):
         raise ValueError("Attention requires BF16 Q/K/V on one device")
     if q.is_cuda and torch.backends.cuda.matmul.allow_tf32:
-        raise ValueError("Disable TF32 for C4V16 FP32 accumulation")
+        raise ValueError("Disable TF32 for FP32 attention accumulation")
 
 
 def attention(q, k, v, *, offset=0, operands=NVFP4Operands):
@@ -114,6 +115,7 @@ def attention(q, k, v, *, offset=0, operands=NVFP4Operands):
     if offset < 0 or offset + q.size(2) != k.size(2):
         raise ValueError("Q must be the suffix of the supplied KV history")
     with torch.autocast(q.device.type, enabled=False):
+        vector = operands.vector
         q, k, raw, quant = _operands(q, k, v, operands)
         chunks = []
         for qs in range(0, q.size(2), TILE):
@@ -126,17 +128,17 @@ def attention(q, k, v, *, offset=0, operands=NVFP4Operands):
             num = torch.zeros_like(query)
             for ks in range(0, stop, TILE):
                 ke = min(ks + TILE, stop)
-                score = bf((query @ k[:, :, ks:ke].transpose(-1, -2)) * (q.size(-1) ** -0.5))
+                score = vector((query @ k[:, :, ks:ke].transpose(-1, -2)) * (q.size(-1) ** -0.5))
                 score = score.masked_fill(torch.arange(ks, ke, device=q.device) > positions[:, None], -torch.inf)
                 highest = torch.maximum(maximum, score.amax(-1, keepdim=True))
-                alpha = bf(bf(maximum - highest).exp())
-                prob = bf(bf(score - highest).exp())
+                alpha = vector(vector(maximum - highest).exp())
+                prob = vector(vector(score - highest).exp())
                 prob = F.pad(prob, (0, TILE - (ke - ks)))
-                denom = bf(bf(denom * alpha) + bf(prob.sum(-1, keepdim=True)))
-                p4 = operands.rows(prob)
+                denom = vector(vector(denom * alpha) + vector(prob.sum(-1, keepdim=True)))
+                p_quant = operands.rows(prob)
                 g = slice(ks // operands.block, (ks + TILE) // operands.block)
-                update = causal_pv(p4, raw[:, :, g], quant[:, :, g], start, ks, operands)
-                num = bf(bf(num * alpha) + bf(update))
+                update = causal_pv(p_quant, raw[:, :, g], quant[:, :, g], start, ks, operands)
+                num = vector(vector(num * alpha) + vector(update))
                 maximum = highest
             chunks.append((num / denom).bfloat16())
         return torch.cat(chunks, dim=2)
@@ -149,24 +151,25 @@ def decode(q, k, v, lengths, *, operands=NVFP4Operands):
     if q.size(2) != 1 or lengths.shape != (q.size(0),):
         raise ValueError("One decode query and length per request required")
     with torch.autocast(q.device.type, enabled=False):
+        vector = operands.vector
         valid = torch.arange(k.size(2), device=q.device) < lengths[:, None]
         padding = ~valid[:, None, :, None]
-        q, k, _, v4 = _operands(q, k.masked_fill(padding, 0), v.masked_fill(padding, 0), operands)
-        score = bf((q @ k.transpose(-1, -2)) * (q.size(-1) ** -0.5)).squeeze(2)
+        q, k, _, v_quant = _operands(q, k.masked_fill(padding, 0), v.masked_fill(padding, 0), operands)
+        score = vector((q @ k.transpose(-1, -2)) * (q.size(-1) ** -0.5)).squeeze(2)
         score = score.masked_fill(~valid[:, None, :], -torch.inf)
         tiles = F.pad(score, (0, -score.size(-1) % TILE), value=-torch.inf).unflatten(-1, (-1, TILE))
         highest = tiles.amax(-1).cummax(-1).values
         old = F.pad(highest[..., :-1], (1, 0), value=-torch.inf)
-        alpha = bf(bf(old - highest).exp())
-        prob = bf(bf(tiles - highest.unsqueeze(-1)).exp())
-        sums = bf(prob.sum(-1))
-        p4 = operands.rows(prob).reshape(*prob.shape[:2], 1, -1, operands.block)
-        parts = pv(p4, v4).squeeze(2)
-        contrib = bf(parts.unflatten(2, (-1, TILE // operands.block)).sum(-2))
+        alpha = vector(vector(old - highest).exp())
+        prob = vector(vector(tiles - highest.unsqueeze(-1)).exp())
+        sums = vector(prob.sum(-1))
+        p_quant = operands.rows(prob).reshape(*prob.shape[:2], 1, -1, operands.block)
+        parts = pv(p_quant, v_quant).squeeze(2)
+        contrib = vector(parts.unflatten(2, (-1, TILE // operands.block)).sum(-2))
         den = torch.zeros_like(sums[..., :1])
         num = torch.zeros_like(q.squeeze(2))
         for t in range(sums.size(-1)):
             a = alpha[..., t : t + 1]
-            den = bf(bf(den * a) + sums[..., t : t + 1])
-            num = bf(bf(num * a) + contrib[:, :, t])
+            den = vector(vector(den * a) + sums[..., t : t + 1])
+            num = vector(vector(num * a) + contrib[:, :, t])
         return (num / den).bfloat16().unsqueeze(2)

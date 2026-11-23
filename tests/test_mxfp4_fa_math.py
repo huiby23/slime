@@ -6,8 +6,9 @@ from pathlib import Path
 
 import torch
 
-from examples.nvfp4_fa_math.run import MX, NV, arguments, identity
+from examples.nvfp4_fa_math.run import MX, MX_C8, NV, arguments, identity
 from slime_plugins.mxfp4_fa.operands import MXFP4Operands as MXOperands
+from slime_plugins.mxfp4_fa.operands import MXFP8Operands
 from slime_plugins.mxfp4_fa.recipe import MXFP4Recipe, fake_quantize, linear, quantize
 from slime_plugins.nvfp4_fa.attention import attention, decode
 
@@ -75,6 +76,63 @@ class Numerical(unittest.TestCase):
             attention(q[:, :, 32:], k, v, offset=32, operands=MXOperands), full[:, :, 32:], atol=0, rtol=0
         )
 
+    def test_mxfp8_blocks_ties_saturation_and_ste(self):
+        # At amax=511, E8M0 is 1. Include normal/subnormal ties, saturation,
+        # and a second partial group with an independent power-of-two scale.
+        vals = [511, -511, 1.0625, 1.1875, -(2**-10), 3 * 2**-10]
+        expected = [448, -448, 1.0, 1.25, -0.0, 2**-8]
+        x = torch.tensor(vals + [0] * 26 + [v / 4 for v in vals], device=self.device, requires_grad=True)
+        decoded = MXFP8Operands.rows(x)
+        ref = x.new_tensor(expected + [0] * 26 + [v / 4 for v in expected])
+        torch.testing.assert_close(decoded, ref, atol=0, rtol=0)
+        torch.testing.assert_close(MXFP8Operands.rows(torch.zeros_like(x)), torch.zeros_like(x))
+        decoded.sum().backward()
+        torch.testing.assert_close(x.grad, torch.ones_like(x))
+
+    def test_c8v32_attention_against_float8_reference(self):
+        # Independent CPU cast to E4M3FN, with each causal prefix rounded
+        # separately. The denominator uses unquantized FP32 probabilities.
+        def cpu_rows(x):
+            x = x.detach().float().cpu()
+            width = x.shape[-1]
+            groups = torch.nn.functional.pad(x, (0, -width % 32)).unflatten(-1, (-1, 32))
+            peak = groups.abs().amax(-1, keepdim=True)
+            exponent = (peak.clamp_min(2.0**-119).log2().floor() - 8).clamp(-127, 127)
+            scale = torch.exp2(exponent)
+            out = (groups / scale).clamp(-448, 448).to(torch.float8_e4m3fn).float() * scale
+            return out.flatten(-2)[..., :width]
+
+        q, k, v = [torch.randn(1, 1, 39, 32, device=self.device).bfloat16().requires_grad_() for _ in range(3)]
+        actual = attention(q, k, v, operands=MXFP8Operands)
+        q8, k8 = cpu_rows(q[0, 0]), cpu_rows(k[0, 0])
+        expected = []
+        for i in range(q.size(2)):
+            scores = (q8[i] * k8[: i + 1]).sum(-1) * 32**-0.5
+            prob = (scores - scores.max()).exp()
+            val8 = cpu_rows(v[0, 0, : i + 1].T)
+            expected.append(((val8 * cpu_rows(prob)).sum(-1) / prob.sum()).bfloat16())
+        torch.testing.assert_close(actual[0, 0].cpu(), torch.stack(expected), rtol=0, atol=0)
+        actual[:, :, 19].float().square().sum().backward()
+        for t in (q, k, v):
+            self.assertTrue(torch.isfinite(t.grad).all() and t.grad.abs().sum() > 0)
+            self.assertEqual(t.grad[:, :, 20:].abs().max().item(), 0)
+
+    def test_c8v32_decode_tile_edges_and_padded_requests(self):
+        n = 161
+        lengths = [1, 31, 32, 33, 127, 128, 129, n]
+        q, k, v = [torch.randn(1, h, n, 32, device=self.device).bfloat16() for h in (4, 2, 2)]
+        full = attention(q, k, v, operands=MXFP8Operands)
+        qb = torch.cat([q[:, :, i - 1 : i] for i in lengths])
+        kb, vb = [t.repeat(len(lengths), 1, 1, 1) for t in (k, v)]
+        for j, i in enumerate(lengths):
+            kb[j, :, i:], vb[j, :, i:] = 65536, -65536
+        lengths_tensor = torch.tensor(lengths, device=self.device)
+        dec = decode(qb, kb, vb, lengths_tensor, operands=MXFP8Operands)
+        torch.testing.assert_close(dec, torch.cat([full[:, :, i - 1 : i] for i in lengths]), atol=0, rtol=0)
+        torch.testing.assert_close(
+            attention(q[:, :, 29:], k, v, offset=29, operands=MXFP8Operands), full[:, :, 29:], atol=0, rtol=0
+        )
+
     def test_linear_ste_and_weight_update(self):
         weights = torch.nn.Parameter(torch.randn(8, 64, device=self.device).bfloat16())
         x = torch.randn(2, 3, 64, device=self.device).bfloat16().requires_grad_()
@@ -125,4 +183,12 @@ class Launch(unittest.TestCase):
             self.assertEqual(flag("--advantage-estimator"), "grpo")
             self.assertEqual(flag("--num-steps-per-rollout"), "1")
             self.assertEqual(flag("--save-interval"), "5")
-        self.assertNotEqual(identity(NV), identity(MX))
+            c8 = arguments(root, root, root, precision=MX_C8, gpus=gpus)
+            idx = c8.index("--spec")
+            self.assertEqual(c8[idx + 1 : idx + 3], ["slime_plugins.mxfp4_fa.megatron", "get_c8v32_spec"])
+            override = json.loads(c8[c8.index("--sglang-json-model-override-args") + 1])
+            self.assertEqual(override["architectures"], ["MXFP4W4A4C8V32Qwen3ForCausalLM"])
+            self.assertEqual(
+                c8[c8.index("--custom-model-provider-path") + 1], flag("--custom-model-provider-path")
+            )
+        self.assertEqual(len({identity(NV), identity(MX), identity(MX_C8)}), 3)

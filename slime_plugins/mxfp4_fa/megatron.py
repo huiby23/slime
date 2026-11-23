@@ -7,7 +7,7 @@ import torch
 
 from slime_plugins.nvfp4_fa.megatron import PackedAttention, get_spec as base_spec
 
-from .operands import MXFP4Operands
+from .operands import MXFP4Operands, MXFP8Operands
 from .recipe import MXFP4Recipe, arithmetic_settings, linear
 
 
@@ -15,10 +15,28 @@ class MXFP4PackedAttention(PackedAttention):
     operands = MXFP4Operands
 
 
-def get_spec(args, config, vp_stage=None):
+class MXFP8PackedAttention(PackedAttention):
+    operands = MXFP8Operands
+
+
+def _spec(args, config, vp_stage, attention_type):
     spec = base_spec(args, config, vp_stage)
-    spec.submodules.self_attention.submodules.core_attention.module = MXFP4PackedAttention
+    spec.submodules.self_attention.submodules.core_attention.module = attention_type
     return spec
+
+
+def get_spec(args, config, vp_stage=None):
+    return _spec(args, config, vp_stage, MXFP4PackedAttention)
+
+
+def get_c8v32_spec(args, config, vp_stage=None):
+    return _spec(args, config, vp_stage, MXFP8PackedAttention)
+
+
+_TRAIN_SPECS = {
+    "get_spec": ("W4A4C4V16", MXFP4PackedAttention),
+    "get_c8v32_spec": ("W4A4C8V32", MXFP8PackedAttention),
+}
 
 
 def _forward(self, x):
@@ -87,8 +105,8 @@ def model_provider(pre_process=True, post_process=True, vp_stage=None):
         for name in ("fp4", "fp8", "sequence_parallel", "delay_wgrad_compute", "tp_comm_overlap")
     ):
         raise ValueError("Native low precision and delayed/overlapped TE GEMMs must be disabled")
-    if list(args.spec or []) != [__name__, "get_spec"]:
-        raise ValueError("W4A4C4V16 requires the MXFP4 attention spec")
+    if not args.spec or len(args.spec) != 2 or args.spec[0] != __name__ or args.spec[1] not in _TRAIN_SPECS:
+        raise ValueError("Select a supported W4A4 attention spec")
     base = copy.copy(args)
     base.custom_model_provider_path = None
     provider = _get_model_provider_func(base)
@@ -103,11 +121,12 @@ def trainer_coverage(args, rollout_id, step_id, model, optimizer, opt_param_sche
     if not getattr(optimizer, "_fa_checked", False):
         modules = [m for chunk in model for m in chunk.modules()]
         projections = sum(hasattr(m, "_mxfp4_recipe") for m in modules)
-        attention_layers = sum(isinstance(m, MXFP4PackedAttention) for m in modules)
+        precision, attention_type = _TRAIN_SPECS[args.spec[1]]
+        attention_layers = sum(isinstance(m, attention_type) for m in modules)
         if (projections, attention_layers) != (144, 36):
-            raise RuntimeError("Incomplete W4A4C4V16 trainer coverage")
+            raise RuntimeError(f"Incomplete {precision} trainer coverage")
         write_json(
             Path(args.save).parent / "coverage" / f"mxfp4_{dist.get_rank()}.json",
-            {"projections": projections, "attention_layers": attention_layers, "precision": "W4A4C4V16"},
+            {"projections": projections, "attention_layers": attention_layers, "precision": precision},
         )
     base_coverage(args, rollout_id, step_id, model, optimizer, opt_param_scheduler)

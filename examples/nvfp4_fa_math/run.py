@@ -15,6 +15,11 @@ from slime_plugins.nvfp4_fa.records import checkpoint, write_json
 REPO = Path(__file__).resolve().parents[2]
 NV = "nvfp4-w16a16-c4v16"
 MX = "mxfp4-w4a4-c4v16"
+MX_C8 = "mxfp4-w4a4-c8v32"
+W4A4_ROUTES = {
+    MX: ("get_spec", "MXFP4W4A4C4V16Qwen3ForCausalLM"),
+    MX_C8: ("get_c8v32_spec", "MXFP4W4A4C8V32Qwen3ForCausalLM"),
+}
 
 MODEL_FILES = {
     "tokenizer.json": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4",
@@ -66,7 +71,8 @@ def file_hash(path):
 def identity(precision=NV):
     h = hashlib.sha256()
     folders = [REPO / "slime_plugins/nvfp4_fa", Path(__file__).parent]
-    if precision == MX:
+    if precision in W4A4_ROUTES:
+        h.update(precision.encode())
         folders.append(REPO / "slime_plugins/mxfp4_fa")
     for folder in folders:
         for p in sorted(folder.rglob("*.py")):
@@ -80,14 +86,15 @@ def identity(precision=NV):
 def arguments(model, data, run, parent=None, step=0, *, precision=NV, gpus=8):
     ckpt = run / "checkpoints"
     args = shlex.split(FLAGS)
-    if precision not in (NV, MX) or gpus not in (2, 8):
+    if precision not in (NV, *W4A4_ROUTES) or gpus not in (2, 8):
         raise ValueError("Unsupported precision or A100 count")
     for flag in ("--actor-num-gpus-per-node", "--rollout-num-gpus", "--num-gpus-per-node"):
         args[args.index(flag) + 1] = str(gpus)
     architecture = "NVFP4FAQwen3ForCausalLM"
-    if precision == MX:
-        architecture = "MXFP4W4A4C4V16Qwen3ForCausalLM"
-        args[args.index("--spec") + 1] = "slime_plugins.mxfp4_fa.megatron"
+    if precision in W4A4_ROUTES:
+        spec, architecture = W4A4_ROUTES[precision]
+        pos = args.index("--spec") + 1
+        args[pos : pos + 2] = ["slime_plugins.mxfp4_fa.megatron", spec]
         args[args.index("--custom-megatron-before-train-step-hook-path") + 1] = "slime_plugins.mxfp4_fa.megatron.trainer_coverage"
         args += ["--custom-model-provider-path", "slime_plugins.mxfp4_fa.megatron.model_provider"]
     args += [
@@ -129,10 +136,10 @@ def main():
     parser.add_argument("--data", required=True, type=Path)
     parser.add_argument("--run-dir", required=True, type=Path)
     parser.add_argument("--resume-from", type=Path, help="Completed checkpoint in a previous attempt directory")
-    parser.add_argument("--precision", choices=(NV, MX), default=NV)
+    parser.add_argument("--precision", choices=(NV, *W4A4_ROUTES), default=NV)
     parser.add_argument("--gpus", type=int, choices=(2, 8), help="Defaults to 2 for MXFP4 and 8 for NVFP4")
     opts = parser.parse_args()
-    gpus = opts.gpus or (2 if opts.precision == MX else 8)
+    gpus = opts.gpus or (2 if opts.precision in W4A4_ROUTES else 8)
     run, model, data = [p.resolve() for p in (opts.run_dir, opts.model, opts.data)]
     parent = opts.resume_from.resolve() if opts.resume_from else None
     step = 0
@@ -150,7 +157,7 @@ def main():
         checkpoint(parent, step)
     args = arguments(model, data, run, parent, step, precision=opts.precision, gpus=gpus)
     env = dict(
-        SGLANG_EXTERNAL_MODEL_PACKAGE=("slime_plugins.mxfp4_fa.sglang_models" if opts.precision == MX else "slime_plugins.nvfp4_fa.sglang_models"),
+        SGLANG_EXTERNAL_MODEL_PACKAGE=("slime_plugins.mxfp4_fa.sglang_models" if opts.precision in W4A4_ROUTES else "slime_plugins.nvfp4_fa.sglang_models"),
         SLIME_DESTROY_WORLD_PROCESS_GROUP="0",
         CUDA_DEVICE_MAX_CONNECTIONS="1",
         NVIDIA_TF32_OVERRIDE="0",

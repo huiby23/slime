@@ -21,6 +21,8 @@ class MXFP4LinearMethod(UnquantizedLinearMethod):
 
 
 class MXFP4W4A4C4V16Qwen3ForCausalLM(NVFP4FAQwen3ForCausalLM):
+    operands = MXFP4Operands
+
     def __init__(self, config, *args, **kwargs):
         super().__init__(config, *args, **kwargs)
         arithmetic_settings()
@@ -28,7 +30,7 @@ class MXFP4W4A4C4V16Qwen3ForCausalLM(NVFP4FAQwen3ForCausalLM):
         installed = {name: 0 for name in projections}
         for name, module in self.named_modules():
             if isinstance(module, RadixAttention):
-                module.fa_operands = MXFP4Operands
+                module.fa_operands = self.operands
             leaf = name.rsplit(".", 1)[-1]
             if leaf in projections:
                 if not isinstance(module.quant_method, UnquantizedLinearMethod):

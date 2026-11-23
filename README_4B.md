@@ -1,6 +1,6 @@
 # Qwen3-4B 低精度训练研究
 
-A100 上的 W4A4C4V16 MATH 实验入口见 [MXFP4 配方](examples/mxfp4_fa_math/README.md)。
+A100 的 W4A4 MATH 实验提供两种注意力配置：[MXFP4 C4V16](examples/mxfp4_fa_math/README.md) 和 [MXFP8 C8V32](examples/mxfp4_w4a4_c8v32_math/README.md)。
 
 本项目在 Slime 中实现线性层 NVFP4 W4A8 数值模拟，并与原生 BF16 训练对照。
 两组各 100 次更新和最终评估已完成。正式实验的原始代码版本保存在标签

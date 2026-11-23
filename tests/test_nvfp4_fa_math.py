@@ -86,6 +86,11 @@ class Core(unittest.TestCase):
         from slime_plugins.mxfp4_fa.megatron import MXFP4PackedAttention
         self._check_packed_trainer_and_request_addresses(MXFP4PackedAttention)
 
+    def test_mxfp8_packed_trainer_and_native_request_addresses(self):
+        from slime_plugins.mxfp4_fa.megatron import MXFP8PackedAttention
+
+        self._check_packed_trainer_and_request_addresses(MXFP8PackedAttention)
+
     def _check_packed_trainer_and_request_addresses(self, attention_cls):
         q, k, v = self.tensors(25)
         split = (0, 9, 25)
