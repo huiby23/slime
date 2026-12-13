@@ -1,0 +1,4 @@
+{
+  "extends": "gsm8k_1to5_fixed_noise.json",
+  "eos_trace": "paired"
+}

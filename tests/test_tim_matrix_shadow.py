@@ -1,3 +1,4 @@
+import gzip
 import json
 import time
 from pathlib import Path
@@ -30,6 +31,36 @@ def test_twelve_checkpoints_survive_best_and_last(tmp_path, monkeypatch):
     assert (tmp_path / "best").resolve() == links[0].resolve()
     assert (tmp_path / "last").resolve() == links[-1].resolve()
     assert all(int((p/"latest_checkpointed_iteration.txt").read_text())+1 == int(p.name[5:]) for p in links)
+
+
+def test_shadow_archive_can_validate_best_and_last_without_periodic_checkpoints(tmp_path, monkeypatch):
+    shadow = tmp_path / "shadow"
+    for name in ("answers", "batches", "evaluation"):
+        (shadow / name).mkdir(parents=True)
+    for step in range(1, 4):
+        (shadow / "answers" / f"train-{step:04d}.jsonl.gz").write_bytes(b"x")
+        (shadow / "batches" / f"batch-{step:04d}.pt").write_bytes(b"x")
+        (shadow / f"update-{step:04d}.npz").write_bytes(b"x")
+    for step in range(4):
+        for mode in ("clean", "int8_sim"):
+            with gzip.open(shadow / "evaluation" / f"{mode}-{step:04d}.jsonl.gz", "wt") as stream:
+                stream.write("{}\n")
+    checkpoints = tmp_path / "checkpoints"
+    for name, rollout_id in (("best", 0), ("last", 2)):
+        path = checkpoints / name
+        path.mkdir(parents=True)
+        (path / "latest_checkpointed_iteration.txt").write_text(str(rollout_id))
+    checked = []
+    monkeypatch.setattr(archive, "check_checkpoint", lambda path, rollout_id: checked.append((path.name, rollout_id)))
+    config = dict(training={"updates": 3}, evaluation={"interval": 1},
+                  rollout={"precision": "int8_sim"}, data={"eval_questions": 1})
+    result = archive.check_run(tmp_path, config, checkpoint_interval=0)
+    assert result["retained_checkpoints"] == [1, 3]
+    assert result["periodic_checkpoints"] == []
+    assert result["paired_evaluations"] == 4
+    assert checked == [("best", 0), ("last", 2)]
+    with pytest.raises(FileNotFoundError):
+        archive.check_run(tmp_path, config, checkpoint_interval=1)
 
 
 def test_training_replay_keeps_reordered_batch_and_checks_answer_identity(tmp_path, monkeypatch):

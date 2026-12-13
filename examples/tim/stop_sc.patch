@@ -1,0 +1,33 @@
+--- a/slime/backends/megatron_utils/loss.py
++++ b/slime/backends/megatron_utils/loss.py
+@@ -1211,6 +1211,12 @@
+         log_probs = torch.cat(log_probs, dim=0)
+         ppo_kl = old_log_probs - log_probs
+ 
++    pg_log_probs = log_probs
++    stop_logp = None
++    if os.environ["TIM_EOS_TRACE_MODE"] in ("stop-sc", "top1-sc"):
++        from slime_plugins.tim.eos_trace.trainer import apply_stop_sc
++
++        pg_log_probs, stop_logp = apply_stop_sc(args, batch, logits, log_probs, get_responses)
+     if pg_loss_type == "reinforce":
+         pg_loss = -advantages.detach() * log_probs
+         pg_clipfrac = torch.zeros_like(log_probs)
+@@ -1218,7 +1224,7 @@
+         pg_loss, pg_clipfrac = compute_cispo_loss(ppo_kl, log_probs, advantages, args.eps_clip, args.eps_clip_high)
+     else:
+         pg_loss, pg_clipfrac = compute_policy_loss(
+-            ppo_kl,
++            ppo_kl if stop_logp is None else old_log_probs - pg_log_probs,
+             advantages,
+             args.eps_clip,
+             args.eps_clip_high,
+@@ -1297,7 +1303,7 @@
+     if os.environ["TIM_EOS_TRACE_MODE"] != "pilot-control":
+         from slime_plugins.tim.eos_trace.trainer import observe
+ 
+-        observe(args, batch, logits, log_probs, modified_response_masks, get_responses)
++        observe(args, batch, logits, pg_log_probs, modified_response_masks, get_responses, stop_logp=stop_logp)
+ 
+     pg_loss = pg_loss_reducer(pg_loss)
+     pg_clipfrac = sum_of_sample_mean(pg_clipfrac)

@@ -1,0 +1,105 @@
+--- a/slime/rollout/sglang_rollout.py
++++ b/slime/rollout/sglang_rollout.py
+@@ -154,9 +154,9 @@
+             )
+         self.remaining_batch_size += len(samples)
+ 
+ 
+-async def generate(args: Namespace, sample: Sample, sampling_params: dict[str, Any]) -> Sample:
++async def generate(args: Namespace, sample: Sample, sampling_params: dict[str, Any], *, evaluation=False) -> Sample:
+     """Generate using traditional SGLang router with token-based workflow"""
+     if args.ci_test:
+         assert isinstance(sample.prompt, str)
+ 
+@@ -186,8 +186,11 @@
+ 
+     from slime.utils.score_centering import score_centering_request
+ 
+     payload.update(score_centering_request(args, sampling_params))
++    from slime_plugins.tim.eos_trace import rollout as eos_trace
++
++    eos_trace.request(sampling_params, payload, evaluation, sample.index)
+     if args.use_rollout_routing_replay:
+         payload["return_routed_experts"] = True
+         if sample.response_length:
+             captured = sample.get_rollout_routed_experts_length()
+@@ -242,8 +245,9 @@
+         new_response_log_probs = [item[0] for item in output["meta_info"]["output_token_logprobs"]]
+     else:
+         new_response_tokens, new_response_log_probs = [], []
+ 
++    eos_trace.capture(sample, sampling_params, output["meta_info"], new_response_tokens, evaluation)
+     sample.append_response_tokens(
+         args,
+         tokens=new_response_tokens,
+         log_probs=new_response_log_probs,
+@@ -335,9 +339,9 @@
+         with state.dp_rank_context() as _:
+             custom_func_path = sample.generate_function_path or args.custom_generate_function_path
+             generate_func = load_function(custom_func_path) if custom_func_path is not None else generate
+ 
+-            if custom_func_path is not None and "evaluation" in inspect.signature(generate_func).parameters:
++            if custom_func_path is None or "evaluation" in inspect.signature(generate_func).parameters:
+                 generate_call = generate_func(args, sample, sampling_params, evaluation=evaluation)
+             else:
+                 generate_call = generate_func(args, sample, sampling_params)
+ 
+--- a/slime/backends/megatron_utils/model.py
++++ b/slime/backends/megatron_utils/model.py
+@@ -563,8 +563,12 @@
+ 
+         custom_before_train_step_hook = load_function(args.custom_megatron_before_train_step_hook_path)
+         custom_before_train_step_hook(args, rollout_id, step_id, model, optimizer, opt_param_scheduler)
+ 
++    from slime_plugins.tim.eos_trace import trainer as eos_trace
++
++    eos_trace.begin(rollout_id, step_id)
++
+     def forward_step(data_iterator: DataIterator, model: GPTModel, return_schedule_plan: bool = False) -> tuple[
+         torch.Tensor,
+         Callable[[torch.Tensor], tuple[torch.Tensor, int, dict[str, torch.Tensor | list[str]]]],
+     ]:
+@@ -602,8 +606,9 @@
+                     "rollout_topk_log_probs",
+                     "rollout_top_p_log_probs",
+                     "teacher_log_probs",
+                     "rollout_mask_sums",
++                    "sample_indices",
+                     # Only present when dumping train debug data; lets the loss
+                     # snapshot each sample's log_probs keyed by rollout position.
+                     *(["partition"] if args.save_debug_train_data is not None else []),
+                 ],
+@@ -661,8 +666,10 @@
+         micro_batch_size=args.micro_batch_size,
+         decoder_seq_length=args.decoder_seq_length,
+         forward_only=False,
+     )
++
++    eos_trace.finish(args, step_global_batch_size)
+ 
+     valid_step = True
+     grad_norm = float("nan")
+     if not getattr(args, "check_for_nan_in_loss_and_grad", True):
+--- a/slime/backends/megatron_utils/loss.py
++++ b/slime/backends/megatron_utils/loss.py
+@@ -1,5 +1,6 @@
+ from argparse import Namespace
++import os
+ from collections.abc import Callable, Iterator
+ from typing import Any
+ 
+ import torch
+@@ -1292,8 +1293,13 @@
+         )
+     else:
+         pg_loss_reducer = sum_of_sample_mean
+ 
++    if os.environ["TIM_EOS_TRACE_MODE"] != "pilot-control":
++        from slime_plugins.tim.eos_trace.trainer import observe
++
++        observe(args, batch, logits, log_probs, modified_response_masks, get_responses)
++
+     pg_loss = pg_loss_reducer(pg_loss)
+     pg_clipfrac = sum_of_sample_mean(pg_clipfrac)
+     ppo_kl = sum_of_sample_mean(ppo_kl)
+ 

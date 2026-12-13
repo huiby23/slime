@@ -10,6 +10,14 @@ import math
 from pathlib import Path
 
 SLIME_COMMIT = "0b0c277d5b4cc66efc3b6db269e2e5184e8f3b1e"
+CHECKPOINT_RETENTIONS = ("best-last", "every-25")
+STOP_SC_MODE = "stop-sc"
+TOP1_SC_MODE = "top1-sc"
+PARTIAL_SC_MODES = (STOP_SC_MODE, TOP1_SC_MODE)
+PAIRED_EOS_MODES = ("paired", "paired-curvature", *PARTIAL_SC_MODES)
+LOGIT_CACHE_ROOT = "/tim-logits-cache"
+CURVATURE_VOCAB_SIZE = 151936
+CURVATURE_FIELDS = 7
 SECTIONS = {
     "schema_version": None,
     "name": None,
@@ -23,8 +31,22 @@ SECTIONS = {
     "data": {"dataset", "screening", "train_questions", "eval_questions", "screen_samples", "min_correct", "max_correct"},
     "runtime": {"image", "slime_commit", "cpus", "memory_gib"},
     "score_centering": {"enabled", "top_k"},
+    "sc_gradient_scope": None,
     "shadow_observation": None,
+    "eos_trace": None,
     "enable_deterministic_inference": None,
+    "enable_deterministic_training": None,
+    "checkpoint_retention": None,
+    "checkpoint_milestones": None,
+}
+OPTIONAL_SECTIONS = {
+    "score_centering", "shadow_observation", "enable_deterministic_inference", "enable_deterministic_training",
+    "checkpoint_retention", "checkpoint_milestones", "sc_gradient_scope", "eos_trace",
+}
+DETERMINISTIC_TRAINING_ENV = {
+    "NCCL_ALGO": "Ring",
+    "NVTE_ALLOW_NONDETERMINISTIC_ALGO": "0",
+    "CUBLAS_WORKSPACE_CONFIG": ":4096:8",
 }
 
 
@@ -65,11 +87,33 @@ def load_config(path, overrides=(), _parents=()):
     return config
 
 
+def checkpoint_pin_interval(config):
+    retention = config.get("checkpoint_retention")
+    if retention == "every-25":
+        return 25
+    if retention is None and config.get("shadow_observation") == "matrices":
+        return config["evaluation"]["interval"]
+    return 0
+
+
+def curvature_storage(config):
+    train = config["training"]
+    samples = train["prompts"] * train["answers"]
+    positions = samples * train["response_tokens"]
+    cache_bytes = positions * (4 * CURVATURE_VOCAB_SIZE + 8)
+    gib = 2**30
+    return dict(
+        vocab_size=CURVATURE_VOCAB_SIZE, scalars_per_position=CURVATURE_FIELDS,
+        per_rollout_cache_bytes=cache_bytes, tmpfs_gib=(cache_bytes + gib - 1) // gib + 1,
+        archive_bytes_upper_bound=positions * train["updates"] * CURVATURE_FIELDS * 4,
+    )
+
+
 def validate_config(config):
-    if set(config) - set(SECTIONS) or set(SECTIONS) - {"score_centering", "shadow_observation", "enable_deterministic_inference"} - set(config):
+    if set(config) - SECTIONS.keys() or SECTIONS.keys() - OPTIONAL_SECTIONS - set(config):
         raise ValueError("Missing/unknown configuration sections: " + str(set(config) ^ set(SECTIONS)))
     for section, keys in SECTIONS.items():
-        if section == "score_centering" and section not in config:
+        if section in OPTIONAL_SECTIONS and section not in config:
             continue
         if keys is not None and (not isinstance(config[section], dict) or set(config[section]) != keys):
             raise ValueError("Missing/unknown keys in " + section)
@@ -91,14 +135,36 @@ def validate_config(config):
         raise ValueError("Unsupported trainer precision")
     if type(config.get("enable_deterministic_inference", False)) is not bool:
         raise ValueError("enable_deterministic_inference must be boolean")
+    if type(config.get("enable_deterministic_training", False)) is not bool:
+        raise ValueError("enable_deterministic_training must be boolean")
+    if "checkpoint_retention" in config and config["checkpoint_retention"] not in CHECKPOINT_RETENTIONS:
+        raise ValueError("checkpoint_retention must be best-last or every-25")
     sc = config.get("score_centering", {"enabled": False, "top_k": 128})
     if type(sc["enabled"]) is not bool or type(sc["top_k"]) is not int or sc["top_k"] != 128:
         raise ValueError("This SC reproduction requires an explicit boolean and top_k=128")
+    if "sc_gradient_scope" in config:
+        if (not sc["enabled"] or config["sc_gradient_scope"] not in ("mlp", "attn")
+            or config["rollout"]["precision"] not in ("fixed_noise", "int8_sim")
+            or not config["topology"]["colocate"] or config["topology"]["sampler_replicas"] != 1):
+            raise ValueError("Module-specific SC requires a single colocated noise or INT8 actor with SC enabled")
     if sc["enabled"] and (config["trainer"] != "bf16" or config["rollout"]["precision"] not in ("bf16", "int8_sim", "fixed_noise")
                           or config["rollout"]["temperature"] != 1 or config["rollout"]["top_p"] != 1
                           or config["rollout"]["top_k"] != -1):
         raise ValueError("SC requires native BF16 training and untruncated temperature-1 rollout")
     mode = config["rollout"]["precision"]
+    if "eos_trace" in config:
+        rollout = config["rollout"]
+        if (config["eos_trace"] not in (*PAIRED_EOS_MODES, "pilot-control") or sc["enabled"]
+                or "shadow_observation" in config or config["trainer"] != "bf16"
+                or mode not in ("fixed_noise", "int8_sim") or not config["topology"]["colocate"]
+                or (rollout["temperature"], rollout["top_p"], rollout["top_k"]) != (1, 1, -1)):
+            raise ValueError("EOS trace requires a native, untruncated single-card BF16 TIM run")
+        if config["eos_trace"] == "pilot-control" and config["training"]["updates"] != 1:
+            raise ValueError("The EOS trace control is a one-update pilot")
+        if config["eos_trace"] == "paired-curvature":
+            train = config["training"]
+            if train["updates"] * train["prompts"] * train["answers"] > 151645:
+                raise ValueError("The paired-curvature sample IDs must fit below the selected EOS token ID")
     if "shadow_observation" in config:
         matrix = config["shadow_observation"] == "matrices"
         if (not (matrix or config["shadow_observation"] is True) or sc["enabled"] or config["trainer"] != "bf16"
@@ -121,6 +187,20 @@ def validate_config(config):
     integers += [ev["interval"], topo["sampler_replicas"], config["runtime"]["cpus"], config["runtime"]["memory_gib"]]
     if any(type(x) is not int or x <= 0 for x in integers):
         raise ValueError("Batch, length, interval, topology and resource sizes must be positive integers")
+    if "checkpoint_milestones" in config:
+        pins = config["checkpoint_milestones"]
+        if (not isinstance(pins, list) or not pins
+                or any(type(step) is not int or not 0 < step <= train["updates"]
+                       or step % train["save_interval"] for step in pins)
+                or pins != sorted(set(pins)) or config.get("checkpoint_retention") != "best-last"):
+            raise ValueError("Checkpoint milestones must be sorted unique completed save steps with best-last retention")
+    if config.get("eos_trace") in PARTIAL_SC_MODES:
+        if (train["micro_batch_size"] != 1 or topo["sampler_replicas"] != 1
+                or not config.get("enable_deterministic_training") or not config.get("enable_deterministic_inference")
+                or train["save_interval"] != ev["interval"] or ev["early_updates"] or ev["retain_early"]):
+            raise ValueError("Partial SC requires the deterministic Phase 3.5 single-card PPO protocol")
+    if config.get("eos_trace") == TOP1_SC_MODE and not config.get("checkpoint_milestones"):
+        raise ValueError("Top-1 SC requires configured weight milestones")
     for value in (ev["early_updates"], ev["retain_early"], train["seed"], config["noise"]["seed"]):
         if type(value) is not int or value < 0:
             raise ValueError("Seeds and early-update counts must be nonnegative integers")
@@ -128,6 +208,10 @@ def validate_config(config):
         raise ValueError("Early checkpoint retention must cover every early evaluation")
     if ev["interval"] % train["save_interval"] or (ev["early_updates"] and train["save_interval"] != 1):
         raise ValueError("Every evaluation must have a matching complete checkpoint")
+    if config.get("checkpoint_retention") == "best-last" and ev["retain_early"]:
+        raise ValueError("best-last retention is incompatible with retaining early checkpoints")
+    if checkpoint_pin_interval(config) % train["save_interval"]:
+        raise ValueError("Every retained periodic checkpoint must have a matching save")
     if train["updates"] > ev["early_updates"] and train["updates"] % ev["interval"]:
         raise ValueError(
             "The final update must have an evaluation: choose a dividing interval or cover it with early_updates"
@@ -334,6 +418,8 @@ def native_command(config, model="/model", output="/output"):
         add("use-score-centering")
         add("score-centering-top-k", config["score_centering"]["top_k"])
         hook = "slime_plugins.tim.score_centering.audit.before_train_step"
+        if "sc_gradient_scope" in config:
+            hook = f"slime_plugins.tim.score_centering.routing.{config['sc_gradient_scope']}_before"
     if config["trainer"] == "nvfp4_sim":
         add("custom-model-provider-path", "slime_plugins.nvfp4_sim.megatron.model_provider")
         hook = "slime_plugins.nvfp4_sim.training_validation.before_train_step"
@@ -378,8 +464,12 @@ def native_command(config, model="/model", output="/output"):
     if config.get("shadow_observation") == "matrices":
         add("custom-rollout-log-function-path", "slime_plugins.tim.shadow.archive.record_train_answers")
         add("score-centering-top-k", 128)
+    if "eos_trace" in config:
+        add("custom-rollout-log-function-path", "slime_plugins.tim.eos_trace.rollout.record_training")
     if config.get("enable_deterministic_inference"):
         add("sglang-enable-deterministic-inference")
+    if config.get("enable_deterministic_training"):
+        add("deterministic-mode")
     return command
 
 
@@ -410,6 +500,8 @@ def runtime_environment(config, model="/model"):
         "WANDB_DIR": "/output/logs",
         "WANDB_CACHE_DIR": "/output/cache/wandb",
     }
+    if config.get("enable_deterministic_training"):
+        env.update(DETERMINISTIC_TRAINING_ENV)
     for key, folder in {
         "HF_HOME": "hf",
         "PIP_CACHE_DIR": "pip",
@@ -434,9 +526,22 @@ def runtime_environment(config, model="/model"):
         env["INT8_QUANTIZATION_AUDIT_PATH"] = "/output/int8-rollout-quantization.json"
     elif mode == "fixed_noise":
         env["SGLANG_EXTERNAL_MODEL_PACKAGE"] = "slime_plugins.tim.fixed_noise.sglang_models"
+    if "eos_trace" in config:
+        env["TIM_EOS_TRACE_MODE"] = config["eos_trace"]
+        env["TIM_EOS_TRACE_ROOT"] = "/output/eos-trace"
+        if config["eos_trace"] in PAIRED_EOS_MODES:
+            env["SGLANG_EXTERNAL_MODEL_PACKAGE"] = "slime_plugins.tim.eos_trace.sglang_models"
+        if config["eos_trace"] == "paired-curvature":
+            env["TIM_LOGIT_CACHE_ROOT"] = LOGIT_CACHE_ROOT
     if config.get("shadow_observation") == "matrices":
         env["TIM_MATRIX_OBSERVATION"] = mode
-        env["TIM_PIN_CHECKPOINT_INTERVAL"] = str(config["evaluation"]["interval"])
     elif config.get("shadow_observation"):
         env["TIM_SHADOW_OUTPUT"] = "/output/shadow"
+    pin_interval = checkpoint_pin_interval(config)
+    if pin_interval:
+        env["TIM_PIN_CHECKPOINT_INTERVAL"] = str(pin_interval)
+    if "checkpoint_milestones" in config:
+        env["TIM_PIN_CHECKPOINT_STEPS"] = ",".join(map(str, config["checkpoint_milestones"]))
+    if config.get("eos_trace") == TOP1_SC_MODE:
+        env["TIM_CHECKPOINT_WEIGHT_ONLY_MILESTONES"] = "1"
     return env

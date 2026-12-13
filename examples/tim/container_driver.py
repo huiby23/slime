@@ -67,6 +67,39 @@ def complete_optimizer_records(records, updates):
     )
 
 
+def periodic_checkpoint_evidence(updates, milestones=None, *, weight_only=False):
+    root = ROOT / "checkpoints"
+    initial = json.loads((ROOT / "initial-checkpoint.json").read_text())
+    shared = Path("/initial-checkpoint/step_0000000")
+    saved = json.loads((shared / "checkpoint-manifest.json").read_text())
+    if (not initial["completed"] or initial["completed_updates"] != 0
+            or initial["weight_sha256"] != saved["weight_sha256"]):
+        raise ValueError("Missing shared step-zero checkpoint")
+    retained = []
+    expected = list(range(25, updates + 1, 25)) if milestones is None else sorted(set(milestones) | {updates})
+    for step in expected:
+        link = (root / "last" if milestones is not None and step == updates
+                else root / "periodic" / f"step_{step:07d}")
+        if weight_only and step != updates:
+            from slime_plugins.tim.bf16.weight_milestones import validate
+
+            validate(link, step, verify_payload=True)
+            retained.append(step)
+            continue
+        if link.resolve(strict=True) != root / ".snapshots" / f"step_{step-1:07d}":
+            raise ValueError(f"Invalid periodic checkpoint at update {step}")
+        manifest = json.loads((link / "checkpoint-manifest.json").read_text())
+        if not manifest["completed"] or manifest["completed_updates"] != step:
+            raise ValueError(f"Incomplete periodic checkpoint at update {step}")
+        if not manifest["shards"] or any((link / p).stat().st_size != size for p, size in manifest["shards"].items()):
+            raise ValueError(f"Invalid shard layout at update {step}")
+        retained.append(step)
+    result = dict(passed=True, initial_weight_sha256=initial["weight_sha256"], retained_updates=retained)
+    if weight_only:
+        result["weight_only_updates"] = [step for step in retained if step != updates]
+    return result
+
+
 def score_centering_evidence(plan):
     if not plan["config"].get("score_centering", {}).get("enabled", False):
         return None
@@ -81,6 +114,13 @@ def score_centering_evidence(plan):
         and 0 <= row.get("train_head_mass", -1) <= 1.0001
         for row in rows
     )
+    route = plan["config"].get("sc_gradient_scope")
+    if route:
+        sc_count = {"mlp": 56, "attn": 140}[route]
+        train = plan["config"]["training"]
+        count = train["prompts"] * train["answers"] // train["micro_batch_size"]
+        passed = passed and all(row.get("routing") == dict(scope=route, sc_tensors=sc_count,
+            native_tensors=226-sc_count, microbatches=count) for row in rows)
     return dict(passed=passed, records=len(rows), expected_updates=expected, top_k=128,
                 scope="Executed native SC correction terms; not convergence evidence")
 
@@ -131,7 +171,7 @@ def int8_execution_evidence(plan):
             config["trainer"] == "bf16" and clean_evaluation_passed and row.get("mode") == "clean"
             and row.get("latest_executed_linears") == row.get("latest_rebuilt_linears") == 0
             and row.get("latest_invalidated_linears") == 113 and row.get("cached_linears") == 0
-            and row.get("cache_rebuilds_verified", 0) >= expected
+            and row.get("cache_rebuilds_verified", 0) >= expected - (plan.get("resume") or {}).get("completed_updates", 0)
             and 0 <= row.get("last_rebuilt_weight_generation", -1) < row.get("weight_generation", 0)
         )
         return refreshed or final_clean
@@ -174,9 +214,15 @@ def main(action):
     ):
         Path(plan["environment"][key]).mkdir(parents=True, exist_ok=True)
     if action == "preflight":
-        from preflight import validate
+        import traceback
 
-        report = validate(plan)
+        try:
+            from preflight import validate
+
+            report = validate(plan)
+        except Exception:
+            (ROOT / "logs/preflight-error.log").write_text(traceback.format_exc())
+            raise
         write(ROOT / "configuration-check.json", report)
         print(json.dumps(report, ensure_ascii=False), flush=True)
         return 0
@@ -187,7 +233,14 @@ def main(action):
         or check["image_id"] != plan["image_id"]
     ):
         raise RuntimeError("Matching final-bundle CPU preflight is required")
-    if optimizer_records() or (ROOT / "checkpoints").exists():
+    resume = plan.get("resume")
+    if resume:
+        start = resume["completed_updates"]
+        if (check.get("resume_completed_updates") != start or not complete_optimizer_records(optimizer_records(), start)
+                or (ROOT / "resume-started").exists()):
+            raise RuntimeError("Resume prefix or preflight mismatch; prepare a fresh resume attempt")
+        (ROOT / "resume-started").touch(exist_ok=False)
+    elif optimizer_records() or (ROOT / "checkpoints").exists():
         raise RuntimeError("Fresh launch only: refusing to overwrite an existing training trajectory")
     # Ignore inherited cluster addresses; this container owns its Ray processes.
     os.environ.pop("RAY_ADDRESS", None)
@@ -208,7 +261,7 @@ def main(action):
     try:
         subprocess.run(ray_command, check=True)
         os.environ["RAY_ADDRESS"] = "127.0.0.1:6379"
-        with (ROOT / "logs/train.log").open("w") as log:
+        with (ROOT / "logs/train.log").open("a" if resume else "w") as log:
             process = subprocess.Popen(plan["training_command"], stdout=log, stderr=subprocess.STDOUT)
             while process.poll() is None:
                 status(plan, "running")
@@ -227,16 +280,38 @@ def main(action):
         passed = (code == 0 and complete_records and record["finite_optimizer_records"] and final_eval
                   and (int8_evidence is None or int8_evidence["passed"])
                   and (sc_evidence is None or sc_evidence["passed"]))
+        eos_evidence = None
+        from protocol import PAIRED_EOS_MODES, STOP_SC_MODE, TOP1_SC_MODE
+
+        trace_mode = plan["config"].get("eos_trace")
+        if passed and trace_mode in PAIRED_EOS_MODES:
+            from slime_plugins.tim.eos_trace.archive import evidence
+
+            train = plan["config"]["training"]
+            eos_evidence = evidence(ROOT, train["updates"], train["prompts"] * train["answers"],
+                                    require_curvature="curvature_storage" in plan,
+                                    require_stop_sc=trace_mode == STOP_SC_MODE,
+                                    require_top1_sc=trace_mode == TOP1_SC_MODE)
+            passed = eos_evidence["passed"]
+        checkpoint_evidence = None
+        if passed and plan["paths"].get("initial_checkpoint_root"):
+            checkpoint_evidence = periodic_checkpoint_evidence(
+                record["planned_updates"], plan["config"].get("checkpoint_milestones"),
+                weight_only=trace_mode == TOP1_SC_MODE,
+            )
         matrix_evidence = None
         if passed and plan["config"].get("shadow_observation") == "matrices":
             from slime_plugins.tim.shadow.archive import check_run
-            matrix_evidence = check_run(ROOT, plan["config"])
+            pin_interval = int(plan["environment"].get("TIM_PIN_CHECKPOINT_INTERVAL", "0"))
+            matrix_evidence = check_run(ROOT, plan["config"], checkpoint_interval=pin_interval)
         write(
             ROOT / "training-validation.json",
             dict(
                 passed=passed,
                 execution=record,
                 matrix_evidence=matrix_evidence,
+                eos_trace_evidence=eos_evidence,
+                checkpoint_evidence=checkpoint_evidence,
                 complete_optimizer_records=complete_records,
                 final_evaluation_present=final_eval,
                 int8_execution_evidence=int8_evidence,
@@ -266,5 +341,6 @@ if __name__ == "__main__":
     try:
         result = main(sys.argv[1])
     finally:
-        restore_output_ownership()
+        if not (ROOT / "resume-lineage.json").exists():
+            restore_output_ownership()
     raise SystemExit(result)

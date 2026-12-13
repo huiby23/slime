@@ -46,6 +46,8 @@ def before_train_step(args, rollout_id, step_id, models, optimizer, scheduler):
                 executed_term_calls=len(terms), response_tokens=int(total[0]), finite=finite,
                 mean_abs_correction=total[1]/total[0], sampler_head_mass=total[2]/total[0],
                 train_head_mass=total[3]/total[0], optimizer_success=bool(outcome[0]))
+            if hasattr(args, "_tim_sc_scope"):
+                record["routing"] = context.pop("routing")
             path = Path(args.save).parent / 'score-centering-audit.jsonl'
             with path.open('a') as stream:
                 stream.write(json.dumps(record, allow_nan=False) + '\n')

@@ -116,6 +116,11 @@ def save_replay_state(actor, pending, rollout_id):
             raise RuntimeError(f"Incomplete single-rank optimizer span for {name}")
         layout[name] = dict(shape=list(param.shape), buffer=int(buffer_index), dtype=str(dtype),
                             bucket=int(bucket), group=group_by_model[param], start=int(span.start), end=int(span.end))
+    from . import matrices, observe
+    if not observe.cumulative:
+        raise RuntimeError("Missing shadow accumulator at checkpoint")
+    torch.save(dict(start=matrices.cumulative_start, completed_updates=rollout_id+1,
+                    vectors=observe.cumulative), Path(pending) / "shadow-cumulative.pt")
     path = Path(pending) / "shadow-replay.pt"
     torch.save(dict(completed_updates=rollout_id+1, scheduler=actor.opt_param_scheduler.state_dict(),
                     optimizer_layout=layout, optimizer_groups=groups), path)
@@ -132,27 +137,38 @@ def check_checkpoint(pending, rollout_id):
         raise RuntimeError("Missing checkpoint RNG or replay state")
 
 
-def check_run(root, config):
+def check_run(root, config, *, checkpoint_interval=None):
     root = Path(root)
     step_count = config["training"]["updates"]
-    interval = config["evaluation"]["interval"]
-    steps = list(range(interval, step_count+1, interval))
+    eval_interval = config["evaluation"]["interval"]
+    evaluation_steps = range(eval_interval, step_count + 1, eval_interval)
+    pin_interval = eval_interval if checkpoint_interval is None else checkpoint_interval
+    periodic_steps = list(range(pin_interval, step_count + 1, pin_interval)) if pin_interval else []
     shadow = root / "shadow"
     for step in range(1, step_count+1):
         paths = (shadow / "answers" / f"train-{step:04d}.jsonl.gz",
                  shadow / "batches" / f"batch-{step:04d}.pt", shadow / f"update-{step:04d}.npz")
         if any(not path.is_file() or not path.stat().st_size for path in paths):
             raise ValueError(f"Missing matrix or rollout archive for step {step}")
-    for step in steps:
-        path = root / "checkpoints" / "periodic" / f"step_{step:07d}"
+    checkpoints = root / "checkpoints"
+    retained = {step: checkpoints / "periodic" / f"step_{step:07d}" for step in periodic_steps}
+    for name in ("best", "last"):
+        path = checkpoints / name
+        step = int((path / "latest_checkpointed_iteration.txt").read_text()) + 1
+        if not 1 <= step <= step_count or (name == "last" and step != step_count):
+            raise ValueError(f"Invalid {name} checkpoint at completed update {step}")
+        if step in retained and not path.samefile(retained[step]):
+            raise ValueError(f"Checkpoint {name} and step {step} point to different snapshots")
+        retained[step] = path
+    for step, path in retained.items():
         if int((path / "latest_checkpointed_iteration.txt").read_text()) != step-1:
             raise ValueError(f"Checkpoint {step} points to the wrong model version")
         check_checkpoint(path, step-1)
-    for step in [0, *steps]:
+    for step in [0, *evaluation_steps]:
         for mode in ("clean", config["rollout"]["precision"]):
             path = shadow / "evaluation" / f"{mode}-{step:04d}.jsonl.gz"
             with gzip.open(path, "rt") as stream:
                 if sum(1 for _ in stream) != config["data"]["eval_questions"]:
                     raise ValueError(f"Incomplete evaluation {path}")
-    return dict(training_batches=step_count, matrix_updates=step_count, retained_checkpoints=steps,
-                paired_evaluations=len(steps)+1)
+    return dict(training_batches=step_count, matrix_updates=step_count, retained_checkpoints=sorted(retained),
+                periodic_checkpoints=periodic_steps, paired_evaluations=len(evaluation_steps)+1)

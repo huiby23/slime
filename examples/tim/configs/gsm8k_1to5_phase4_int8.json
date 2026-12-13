@@ -1,0 +1,9 @@
+{
+  "extends": "gsm8k_1to5_phase3_int8.json",
+  "name": "gsm8k_1to5_phase4_stop_sc_int8",
+  "eos_trace": "stop-sc",
+  "enable_deterministic_inference": true,
+  "enable_deterministic_training": true,
+  "checkpoint_retention": "best-last",
+  "checkpoint_milestones": [50, 75, 100]
+}

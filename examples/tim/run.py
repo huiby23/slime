@@ -17,7 +17,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from protocol import gpu_count, load_config, native_command, runtime_environment
+from protocol import (
+    CHECKPOINT_RETENTIONS, LOGIT_CACHE_ROOT, PAIRED_EOS_MODES, PARTIAL_SC_MODES, curvature_storage,
+    gpu_count, load_config, native_command, runtime_environment, validate_config,
+)
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -161,7 +164,7 @@ def safe_extract(stream, destination):
     stream.extractall(destination)
 
 
-def copy_sources(output, source_repo, commit, shadow=False):
+def copy_sources(output, source_repo, commit, shadow=False, sc_scope=None, eos_trace=None):
     """Archive the selected commit, then overlay only explicit research packages."""
     destination = output / "sources"
     destination.mkdir()
@@ -175,6 +178,16 @@ def copy_sources(output, source_repo, commit, shadow=False):
     archive.unlink()
     if shadow:
         subprocess.run(["git", "apply", str(Path(__file__).with_name("shadow.patch").resolve())], cwd=pinned, check=True)
+    if sc_scope is not None:
+        subprocess.run(["git", "apply", str(Path(__file__).with_name("layer_sc.patch").resolve())], cwd=pinned, check=True)
+    if eos_trace is not None:
+        subprocess.run(
+            ["git", "apply", str(Path(__file__).with_name("eos_trace.patch").resolve())], cwd=pinned, check=True
+        )
+    if eos_trace in PARTIAL_SC_MODES:
+        subprocess.run(
+            ["git", "apply", str(Path(__file__).with_name("stop_sc.patch").resolve())], cwd=pinned, check=True
+        )
     extensions = destination / "extensions/slime_plugins"
     extensions.mkdir(parents=True)
     (extensions / "__init__.py").write_text(
@@ -221,14 +234,32 @@ def cpu_driver_library():
 
 def make_plan(args):
     config = load_config(args.config, args.set)
-    if args.enable_deterministic_inference:
-        config["enable_deterministic_inference"] = True
+    if args.enable_deterministic_inference is not None:
+        config["enable_deterministic_inference"] = args.enable_deterministic_inference
+    if args.enable_deterministic_training is not None and (
+        args.enable_deterministic_training or "enable_deterministic_training" in config
+    ):
+        config["enable_deterministic_training"] = args.enable_deterministic_training
+    if args.checkpoint_retention is not None:
+        config["checkpoint_retention"] = args.checkpoint_retention
+    validate_config(config)
     source_repo = Path(args.slime_repo).resolve()
     commit = git(source_repo, "rev-parse", config["runtime"]["slime_commit"] + "^{commit}")
     model = Path(args.model_path).resolve(strict=True)
     mount, inside = model_mount(model)
     train, evaluation = Path(args.train_data).resolve(strict=True), Path(args.eval_data).resolve(strict=True)
     output = Path(args.output_dir).expanduser().resolve()
+    initial = getattr(args, "initial_checkpoint_root", None)
+    reuse_initial = config.get("eos_trace") in PARTIAL_SC_MODES
+    if reuse_initial and initial is None:
+        raise ValueError("Partial SC requires the existing Phase 3.5 shared initial checkpoint root")
+    if initial is not None:
+        initial = initial.expanduser().resolve()
+        if not reuse_initial and (config.get("eos_trace") not in PAIRED_EOS_MODES
+                                  or config.get("checkpoint_retention") != "every-25"):
+            raise ValueError("A shared initial checkpoint requires paired EOS tracing and every-25 retention")
+        if initial == output or initial in output.parents or output in initial.parents or "," in str(initial):
+            raise ValueError("The shared initial checkpoint and run must use separate directories")
     if any(str(p).find(",") >= 0 for p in (mount, train, evaluation, output)):
         raise ValueError("Docker bind-mount paths cannot contain commas")
     devices = [item.strip() for item in args.gpus.split(",") if item.strip()] if args.gpus else []
@@ -254,7 +285,7 @@ def make_plan(args):
     elif args.noise_bank:
         raise ValueError("--noise-bank is only valid for fixed-noise rollout")
     check_output_location(output, model, noise)
-    return {
+    plan = {
         "schema_version": 1,
         "config": config,
         "slime_commit": commit,
@@ -278,6 +309,24 @@ def make_plan(args):
         "historical_resume": False,
         "noise_identity": noise_identity,
     }
+    if initial is not None:
+        check_output_location(initial, model, noise)
+        plan["paths"]["initial_checkpoint_root"] = str(initial)
+        plan["environment"]["TIM_SHARED_INITIAL_CHECKPOINT"] = "1"
+        if reuse_initial:
+            manifest = initial / "step_0000000/checkpoint-manifest.json"
+            saved = json.loads(manifest.read_text())
+            if not saved["completed"] or saved["completed_updates"] != 0:
+                raise ValueError("The supplied checkpoint must be the complete Phase 3.5 step zero")
+            plan["initial_checkpoint_identity"] = dict(manifest_sha256=sha(manifest),
+                                                         weight_sha256=saved["weight_sha256"])
+            plan["environment"]["TIM_REUSE_INITIAL_CHECKPOINT"] = "1"
+            cmd = plan["training_command"]
+            cmd[cmd.index("--load") + 1] = "/initial-checkpoint/step_0000000"
+            cmd.extend(("--start-rollout-id", "0"))
+    if config.get("eos_trace") == "paired-curvature":
+        plan["curvature_storage"] = curvature_storage(config)
+    return plan
 
 
 def prepare(args, plan):
@@ -290,9 +339,15 @@ def prepare(args, plan):
         ["docker", "image", "inspect", image, "--format", "{{.Id}}"], text=True
     ).strip()
     output.mkdir(parents=True, exist_ok=True)
+    if initial := plan["paths"].get("initial_checkpoint_root"):
+        Path(initial).mkdir(parents=True, exist_ok=True)
     plan["created_at_utc"] = datetime.now(timezone.utc).isoformat()
     plan["model"] = check_model(Path(plan["paths"]["model"]))
-    plan["source_files_sha256"] = copy_sources(output, Path(args.slime_repo), plan["slime_commit"], plan["config"].get("shadow_observation", False))
+    config = plan["config"]
+    plan["source_files_sha256"] = copy_sources(
+        output, Path(args.slime_repo), plan["slime_commit"], config.get("shadow_observation", False),
+        config.get("sc_gradient_scope"), config.get("eos_trace"),
+    )
     plan["source_bundle_sha256"] = hashlib.sha256(
         json.dumps(plan["source_files_sha256"], sort_keys=True).encode()
     ).hexdigest()
@@ -370,6 +425,7 @@ def idle_gpu_uuids(devices, *, skip_busy_check=False):
 def docker_command(plan, action):
     paths, runtime = plan["paths"], plan["config"]["runtime"]
     output = Path(paths["output"])
+    tmpfs_gib = plan.get("curvature_storage", {}).get("tmpfs_gib", 0)
     identity = hashlib.sha256(str(output).encode()).hexdigest()[:12]
     command = [
         "docker",
@@ -385,12 +441,14 @@ def docker_command(plan, action):
         "--cpus",
         str(runtime["cpus"]),
         "--memory",
-        str(runtime["memory_gib"]) + "g",
+        str(runtime["memory_gib"] + tmpfs_gib) + "g",
         "--pids-limit",
         "4096",
         "--shm-size",
         "8g",
     ]
+    if tmpfs_gib:
+        command.extend(["--tmpfs", f"{LOGIT_CACHE_ROOT}:rw,nosuid,nodev,noexec,size={tmpfs_gib}g"])
     mounts = [
         (output, "/output", False),
         (output / "sources/slime", "/runtime/slime", True),
@@ -402,6 +460,9 @@ def docker_command(plan, action):
     ]
     if paths["noise_bank"]:
         mounts.append((Path(paths["noise_bank"]), "/noise-bank", True))
+    if initial := paths.get("initial_checkpoint_root"):
+        mounts.append((Path(initial), "/initial-checkpoint",
+                       action == "preflight" or "initial_checkpoint_identity" in plan))
     if action == "preflight" and plan.get("cpu_driver_library"):
         mounts.append((Path(plan["cpu_driver_library"]), "/usr/lib/x86_64-linux-gnu/libcuda.so.1", True))
     for source, target, readonly in mounts:
@@ -428,12 +489,23 @@ def main():
     parser.add_argument("action", choices=("plan", "prepare", "preflight", "train"))
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--set", action="append", default=[], metavar="SECTION.KEY=JSON_VALUE")
-    parser.add_argument("--enable-deterministic-inference", action="store_true",
-                        help="Enable SGLang deterministic inference and Slime per-response sampling seeds")
+    determinism = parser.add_mutually_exclusive_group()
+    determinism.add_argument("--enable-deterministic-inference", action="store_true", default=None,
+                             help="Enable SGLang deterministic inference and Slime per-response sampling seeds")
+    determinism.add_argument("--no-enable-deterministic-inference", action="store_false",
+                             dest="enable_deterministic_inference", help="Disable deterministic inference")
+    train_determinism = parser.add_mutually_exclusive_group()
+    train_determinism.add_argument("--enable-deterministic-training", action="store_true", default=None,
+                                   help="Enable Megatron deterministic mode")
+    train_determinism.add_argument("--no-enable-deterministic-training", action="store_false",
+                                   dest="enable_deterministic_training", help="Disable Megatron deterministic mode")
+    parser.add_argument("--checkpoint-retention", choices=CHECKPOINT_RETENTIONS,
+                        help="Keep best/last only or also retain a checkpoint every 25 updates")
     parser.add_argument("--model-path", required=True, type=Path)
     parser.add_argument("--train-data", required=True, type=Path)
     parser.add_argument("--eval-data", required=True, type=Path)
     parser.add_argument("--output-dir", required=True, type=Path)
+    parser.add_argument("--initial-checkpoint-root", type=Path, help="Directory shared by paired EOS runs for step zero")
     parser.add_argument(
         "--slime-repo", default=REPO, type=Path, help="Git repository containing the pinned Slime commit"
     )
@@ -455,8 +527,9 @@ def main():
         if args.action == "prepare":
             raise FileExistsError("Preparation already exists")
         previous = json.loads(prepared.read_text())
-        for key in ("config", "paths", "data", "training_command", "environment", "slime_commit"):
-            if previous[key] != plan[key]:
+        for key in ("config", "paths", "data", "training_command", "environment", "slime_commit", "curvature_storage",
+                    "initial_checkpoint_identity", "noise_identity"):
+            if previous.get(key) != plan.get(key):
                 raise ValueError("Launch differs from prepared experiment: " + key)
         previous["gpus"] = plan["gpus"]
         plan = previous

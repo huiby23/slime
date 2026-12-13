@@ -1,0 +1,5 @@
+{
+  "extends": "gsm8k_1to5_phase4_int8.json",
+  "name": "gsm8k_1to5_phase41_top1_sc_int8",
+  "eos_trace": "top1-sc"
+}

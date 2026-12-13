@@ -54,6 +54,12 @@ def runtime_protocol_check(args, source_path=None):
     }
     if source_path is not None:
         report["native_periodic_calls"] = validate_native_periodic_calls(source_path)
+    from slime_plugins.tim.bf16 import initial_checkpoint
+
+    if initial_checkpoint.enabled():
+        initial_checkpoint.protocol(args)
+        assert Path("/initial-checkpoint").is_dir()
+        report["shared_initial_checkpoint"] = True
     return report
 
 
@@ -106,6 +112,7 @@ def validate_native_periodic_calls(source_path):
 def main():
     """Run with the selected pinned Slime checkout and this repo on PYTHONPATH."""
     import train as baseline
+    from slime_plugins.tim.bf16 import initial_checkpoint
     from slime_plugins.tim.bf16.checkpoint_policy import save_last
     from slime_plugins.tim.bf16.training_validation import expected_optimizer_settings
 
@@ -113,6 +120,8 @@ def main():
     protocol = runtime_protocol_check(args, baseline.__file__)
     expected_optimizer_settings(args)
     baseline.save_checkpoint = save_last
+    if initial_checkpoint.enabled():
+        baseline.create_training_models = initial_checkpoint.wrap_create_training_models(baseline.create_training_models)
     baseline.should_run_periodic_action = make_periodic_action(
         baseline.should_run_periodic_action, args.eval_interval, protocol["early_eval_updates"]
     )

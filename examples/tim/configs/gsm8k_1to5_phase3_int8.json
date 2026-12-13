@@ -1,0 +1,4 @@
+{
+  "extends": "gsm8k_1to5_int8_rollout.json",
+  "eos_trace": "paired"
+}

@@ -1,0 +1,11 @@
+--- a/slime/backends/megatron_utils/model.py
++++ b/slime/backends/megatron_utils/model.py
+@@ -652,6 +652,8 @@
+ 
+     # Forward pass.
+     forward_backward_func = get_forward_backward_func()
++    from slime_plugins.tim.score_centering.routing import mixed_backward
++    forward_backward_func = partial(mixed_backward, forward_backward_func, args, optimizer, forward_step)
+     losses_reduced = forward_backward_func(
+         forward_step_func=_wrap_forward_step_with_microbatch_pbar(forward_step, microbatch_pbar),
+         data_iterator=data_iterator,

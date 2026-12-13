@@ -16,6 +16,8 @@ from datetime import datetime, timezone
 from itertools import chain
 from pathlib import Path
 
+from . import weight_milestones
+
 
 def atomic_json(path, value):
     temporary = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
@@ -31,7 +33,8 @@ def _state(root):
     if count < 0:
         raise ValueError("TIM_RETAIN_EARLY_CHECKPOINTS must be nonnegative")
     return {
-        "policy": "best-last-early" if count else "best-last",
+        "policy": ("last-hf-milestones" if weight_milestones.enabled()
+                   else "best-last-early" if count else "best-last"),
         "best": None,
         "retain_early_completed_updates": count,
         "early": {},
@@ -58,6 +61,9 @@ def prune(root):
             target.relative_to(snapshots.resolve())
             keep.add(target)
     for pointer in chain((root / "early").glob("step_*"), (root / "periodic").glob("step_*")):
+        if (weight_milestones.enabled() and pointer.parent == root / "periodic"
+                and not pointer.is_symlink() and (pointer / "weight-milestone.json").is_file()):
+            continue
         if not pointer.is_symlink():
             raise RuntimeError("Refusing an unmanaged checkpoint: " + str(pointer))
         target = pointer.resolve(strict=True)
@@ -80,18 +86,29 @@ def publish_last(root, pending, rollout_id):
     target = snapshots / f"step_{rollout_id:07d}"
     if target.exists():
         raise FileExistsError("Checkpoint snapshots are immutable: " + str(target))
-    pending.rename(target)
-    _point(root, "last", target)
-    state = _state(root)
-    state["last"] = {"rollout_id": rollout_id, "completed_updates": rollout_id + 1, "snapshot": str(target)}
     interval = int(os.environ.get("TIM_PIN_CHECKPOINT_INTERVAL", "0"))
-    if interval and (rollout_id + 1) % interval == 0:
+    milestones = os.environ.get("TIM_PIN_CHECKPOINT_STEPS", "").split(",")
+    completed = rollout_id + 1
+    pinned = (interval and completed % interval == 0) or str(completed) in milestones
+    publish_weights = pinned and weight_milestones.enabled()
+    if publish_weights:
+        weight_milestones.validate(pending / "replay-weights", completed)
+        if (root / "periodic" / f"step_{completed:07d}").exists():
+            raise FileExistsError(f"Replay weights already published for update {completed}")
+    pending.rename(target)
+    state = _state(root)
+    state["last"] = {"rollout_id": rollout_id, "completed_updates": completed, "snapshot": str(target)}
+    if pinned:
         directory = root / "periodic"
         directory.mkdir(exist_ok=True)
-        name = f"step_{rollout_id + 1:07d}"
-        _point(directory, name, target)
-        state["policy"] = "best-last-periodic"
-        state.setdefault("periodic", {})[str(rollout_id + 1)] = str(Path("periodic") / name)
+        name = f"step_{completed:07d}"
+        if publish_weights:
+            (target / "replay-weights").rename(directory / name)
+        else:
+            _point(directory, name, target)
+            state["policy"] = "best-last-periodic" if interval else "best-last-milestones"
+        state.setdefault("periodic", {})[str(completed)] = str(Path("periodic") / name)
+    _point(root, "last", target)
     early_count = state.get("retain_early_completed_updates", 0)
     if rollout_id + 1 <= early_count:
         early_root = root / "early"
@@ -132,8 +149,11 @@ def record_evaluation(root, rollout_id, score, questions, metric="eval/gsm8k"):
     if last is not None and last["rollout_id"] == rollout_id:
         best = state.get("best")
         if best is None or score > best["score"]:
-            _point(root, "best", Path(last["snapshot"]))
-            state["best"] = dict(last, **evaluation)
+            if weight_milestones.enabled():
+                state["best"] = evaluation
+            else:
+                _point(root, "best", Path(last["snapshot"]))
+                state["best"] = dict(last, **evaluation)
     atomic_json(root / "checkpoint-policy.json", state)
     prune(root)
     return state
@@ -155,6 +175,10 @@ def eval_log_hook(rollout_id, args, data, extra_metrics=None):
         "eval_completed_updates/step": completed,
     }
     if samples := data[dataset].get("samples"):
+        if os.environ.get("TIM_EOS_TRACE_MODE"):
+            from slime_plugins.tim.eos_trace.rollout import write_evaluation_metrics
+
+            write_evaluation_metrics(args, completed, samples)
         metrics["eval_completed_updates/response_len/mean"] = sum(
             sample.effective_response_length for sample in samples
         ) / len(samples)
@@ -215,6 +239,39 @@ def save_last(args, rollout_id, actor_model, critic_model, rollout_manager, **kw
             actor, = handlers
             ray.get(actor.__ray_call__.remote(save_replay_state, str(pending), rollout_id))
             check_checkpoint(pending, rollout_id)
+        if os.environ.get("TIM_SHARED_INITIAL_CHECKPOINT") == "1":
+            from .initial_checkpoint import record_snapshot
+
+            completed = rollout_id + 1
+            manifest = record_snapshot(pending, completed, rollout_id, rollout_id)
+            if (weight_milestones.enabled()
+                    and str(completed) in os.environ["TIM_PIN_CHECKPOINT_STEPS"].split(",")):
+                (actor,) = handlers
+                destination = pending / "replay-weights"
+                ray.get(actor.__ray_call__.remote(weight_milestones.export, str(destination)))
+                weight_milestones.record(destination, completed, manifest["weight_sha256"])
+            if completed == 25:
+                initial = json.loads((root.parent / "initial-checkpoint.json").read_text())
+                measured = manifest["allocated_bytes"]
+                plan = json.loads((root.parent / "resolved-config.json").read_text())
+                if weight_milestones.enabled():
+                    milestones = plan["config"]["checkpoint_milestones"]
+                    model_bytes = sum(path.stat().st_size for path in Path(args.hf_checkpoint).glob("*.safetensors"))
+                    projected = 2 * measured + len(milestones) * model_bytes
+                elif "initial_checkpoint_identity" in plan:
+                    projected = measured * (len(plan["config"].get("checkpoint_milestones", [])) + 2)
+                else:
+                    projected = initial["allocated_bytes"] + measured * (2 * args.num_rollout // 25)
+                per_run_curvature_bytes = plan.get("curvature_storage", {}).get("archive_bytes_upper_bound", 0)
+                disk = shutil.disk_usage(root)
+                atomic_json(root.parent / "checkpoint-budget.json", dict(
+                    measured_step=completed, checkpoint_bytes=measured,
+                    shared_initial_bytes=initial["allocated_bytes"],
+                    **({"projected_this_run_checkpoint_bytes": projected} if "initial_checkpoint_identity" in plan
+                       else {"projected_total_checkpoint_bytes": projected}),
+                    curvature_archive_bytes_upper_bound=2 * per_run_curvature_bytes,
+                    available_bytes=disk.free,
+                ))
         return publish_last(root, pending, rollout_id)
     finally:
         args.save = actor_model.args.save = previous

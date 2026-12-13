@@ -1,6 +1,8 @@
 """Per-matrix gradient geometry and weight-rounding measurements for Qwen3."""
 import hashlib
 import math
+import os
+from pathlib import Path
 import time
 from types import SimpleNamespace
 
@@ -60,8 +62,28 @@ def rounded_updates(old, real, shadow, width, quantized, delta):
     return changes, counts
 
 
+cumulative_start = 0
+
+
+def restore_cumulative(step):
+    global cumulative_start
+    start = int(os.environ.get("TIM_RESUME_COMPLETED", "0"))
+    if not start or step != start or observe.cumulative:
+        return
+    state_file = Path("/restore/shadow-cumulative.pt")
+    if state_file.is_file():
+        state = torch.load(state_file, mmap=True, map_location="cpu", weights_only=True)
+        if state["completed_updates"] != start:
+            raise ValueError("Shadow accumulator checkpoint mismatch")
+        observe.cumulative.update(state["vectors"])
+        cumulative_start = state["start"]
+    else:
+        cumulative_start = start
+
+
 @torch.no_grad()
 def record_update(args, observation, step, grad_norm, mode, root):
+    restore_cumulative(step)
     norm, scale, base_norm, records = observation
     if not math.isclose(float(grad_norm), base_norm, rel_tol=5e-4, abs_tol=1e-6):
         raise ValueError(f"Native gradient norm {grad_norm} differs from shadow observer {base_norm}")
@@ -109,6 +131,10 @@ def record_update(args, observation, step, grad_norm, mode, root):
     if len(keys) != 11*args.num_layers + 2:
         raise ValueError(f"Unexpected trainable matrix coverage: {len(keys)}")
     saved = {field: np.stack([blocks[k][field] for k in keys]) for field in blocks[keys[0]]}
+    saved["cumulative_start_updates"] = cumulative_start
+    if cumulative_start:
+        saved["segment_cumulative_sq"] = saved["cumulative_sq"]
+        saved["cumulative_sq"] = np.full_like(saved["segment_cumulative_sq"], np.nan)
     if mode == "int8_sim":
         del saved["noise_dot"]
     if not np.isclose(saved["gram"][:,0,0].sum(), float(grad_norm)**2, rtol=.002, atol=1e-9):

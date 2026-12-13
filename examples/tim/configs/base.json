@@ -2,7 +2,7 @@
   "schema_version": 1,
   "name": "base",
   "trainer": "bf16",
-  "rollout": {"precision": "bf16", "temperature": 1.0, "top_p": 1.0, "top_k": -1, "mem_fraction": 0.18, "max_running_requests": 16},
+  "rollout": {"precision": "bf16", "temperature": 1.0, "top_p": 1.0, "top_k": -1, "mem_fraction": 0.3, "max_running_requests": 32},
   "training": {"updates": 500, "prompts": 16, "answers": 8, "micro_batch_size": 1, "response_tokens": 1024, "context_tokens": 2048, "seed": 42, "save_interval": 1},
   "optimizer": {"lr": 1e-6, "weight_decay": 0.01, "beta1": 0.9, "beta2": 0.98},
   "evaluation": {"interval": 25, "early_updates": 0, "retain_early": 0, "precision": "bf16"},

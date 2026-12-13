@@ -6,6 +6,8 @@ import os
 import sys
 from pathlib import Path
 
+from protocol import DETERMINISTIC_TRAINING_ENV, PAIRED_EOS_MODES, TOP1_SC_MODE, checkpoint_pin_interval
+
 
 def validate(plan):
     import torch
@@ -21,10 +23,50 @@ def validate(plan):
     args, _ = parse_args(return_restore_plan=True)
     config = plan["config"]
     assert args.sglang_enable_deterministic_inference == config.get("enable_deterministic_inference", False)
+    assert args.deterministic_mode == config.get("enable_deterministic_training", False)
+    assert args.sglang_max_running_requests == config["rollout"]["max_running_requests"]
+    if args.deterministic_mode:
+        assert torch.are_deterministic_algorithms_enabled()
+        assert all(os.environ.get(key) == value for key, value in DETERMINISTIC_TRAINING_ENV.items())
+    pin_interval = checkpoint_pin_interval(config)
+    assert int(os.environ.get("TIM_PIN_CHECKPOINT_INTERVAL", "0")) == pin_interval
+    milestones = config.get("checkpoint_milestones", [])
+    assert os.environ.get("TIM_PIN_CHECKPOINT_STEPS", "") == ",".join(map(str, milestones))
+    weight_only = config.get("eos_trace") == TOP1_SC_MODE
+    assert (os.environ.get("TIM_CHECKPOINT_WEIGHT_ONLY_MILESTONES") == "1") == weight_only
     t, o, e = (config[k] for k in ("training", "optimizer", "evaluation"))
     assert args.bf16 and not args.fp8 and not args.fp4
-    assert args.finetune and args.no_load_optim and args.no_load_rng and args.start_rollout_id == 0
-    assert args.hf_checkpoint == args.load == plan["paths"]["model_container"]
+    resume = plan.get("resume")
+    reused_initial = None
+    if resume:
+        from torch.distributed.checkpoint import FileSystemReader
+
+        step = resume["completed_updates"]
+        snap = Path("/restore")
+        assert args.load == str(snap) and args.start_rollout_id == step
+        assert not (args.finetune or args.no_load_optim or args.no_load_rng or args.check_weight_update_equal)
+        assert args.hf_checkpoint == plan["paths"]["model_container"]
+        assert int((snap / "latest_checkpointed_iteration.txt").read_text()) == step - 1
+        keys = FileSystemReader(snap / f"iter_{step-1:07d}").read_metadata().state_dict_metadata
+        for suffix in (".param", ".exp_avg", ".exp_avg_sq"):
+            assert any(key.startswith("optimizer.") and key.endswith(suffix) for key in keys)
+        assert any(key.startswith("rng_state") for key in keys)
+        cursor = torch.load(snap / "rollout" / f"global_dataset_state_dict_{step-1}.pt",
+                            map_location="cpu", weights_only=False)
+        assert cursor["sample_group_index"] == step * t["prompts"]
+        assert cursor["sample_index"] == step * t["prompts"] * t["answers"]
+        if config.get("shadow_observation") == "matrices":
+            from slime_plugins.tim.shadow.archive import check_checkpoint
+            check_checkpoint(snap, step - 1)
+    else:
+        assert args.finetune and args.no_load_optim and args.no_load_rng and args.start_rollout_id == 0
+        assert args.hf_checkpoint == plan["paths"]["model_container"]
+        if "initial_checkpoint_identity" in plan:
+            from slime_plugins.tim.bf16.initial_checkpoint import validate_reused
+
+            reused_initial = validate_reused(plan, args, verify_payload=True)
+        else:
+            assert args.hf_checkpoint == args.load
     assert args.num_rollout == t["updates"] and args.rollout_batch_size == t["prompts"]
     assert args.n_samples_per_prompt == t["answers"] and args.global_batch_size == t["prompts"] * t["answers"]
     assert args.micro_batch_size == t["micro_batch_size"]
@@ -50,6 +92,13 @@ def validate(plan):
         assert not args.custom_tis_function_path
         assert score_centering_request(args, {}) == dict(return_logprob=True, top_logprobs_num=128)
         sc_validation = validate_cpu()
+        if "sc_gradient_scope" in config:
+            from slime_plugins.tim.score_centering.routing_check import check_cpu
+            scope = config["sc_gradient_scope"]
+            assert args.custom_megatron_before_train_step_hook_path == f"slime_plugins.tim.score_centering.routing.{scope}_before"
+            model_source = Path("/runtime/slime/slime/backends/megatron_utils/model.py").read_text()
+            assert "partial(mixed_backward, forward_backward_func, args, optimizer, forward_step)" in model_source
+            sc_validation["layer_routing"] = check_cpu(scope)
         from sglang.srt.managers.io_struct import GenerateReqInput
         request = GenerateReqInput(input_ids=[1], sampling_params={"temperature": 1.0},
                                    return_logprob=True, top_logprobs_num=128)
@@ -82,6 +131,9 @@ def validate(plan):
     override = json.loads(args.sglang_json_model_override_args or "{}")
     mode = config["rollout"]["precision"]
     noise_validation = None
+    eos_check = None
+    eos_sampler = ("slime_plugins.tim.eos_trace.sglang_models"
+                   if config.get("eos_trace") in PAIRED_EOS_MODES else None)
     if mode == "bf16":
         assert not override and not os.environ.get("SGLANG_EXTERNAL_MODEL_PACKAGE")
     elif mode == "nvfp4_sim":
@@ -93,7 +145,7 @@ def validate(plan):
         assert override["architectures"] == ["INT8SimQwen3ForCausalLM"]
         assert override["int8_sim_backend"] == "native" and override["int8_sim_weight_cache"]
         assert override["int8_sim_include_output_layer"]
-        assert os.environ["SGLANG_EXTERNAL_MODEL_PACKAGE"] == "slime_plugins.int8_sim.sglang_models"
+        assert os.environ["SGLANG_EXTERNAL_MODEL_PACKAGE"] == (eos_sampler or "slime_plugins.int8_sim.sglang_models")
         assert os.environ["INT8_SIM_GEMM_BACKEND"] == "native"
         from slime_plugins.int8_sim.sglang_models.qwen3 import INT8SimQwen3ForCausalLM
         assert callable(INT8SimQwen3ForCausalLM)
@@ -107,7 +159,7 @@ def validate(plan):
 
         assert override["fixed_noise_scale"] == config["noise"]["sigma"]
         assert args.eval_function_path == "slime_plugins.tim.fixed_noise.eval.generate_rollout"
-        assert os.environ["SGLANG_EXTERNAL_MODEL_PACKAGE"] == "slime_plugins.tim.fixed_noise.sglang_models"
+        assert os.environ["SGLANG_EXTERNAL_MODEL_PACKAGE"] == (eos_sampler or "slime_plugins.tim.fixed_noise.sglang_models")
         bank = verify_bank(
             Path("/noise-bank"), source_identity(Path(args.hf_checkpoint)),
             config["noise"]["seed"], config["noise"]["distribution"],
@@ -120,6 +172,10 @@ def validate(plan):
             runtime_scale=config["noise"]["sigma"],
             noise_distribution=bank.get("noise_distribution", "relative_initial"),
         )
+    if "eos_trace" in config:
+        from slime_plugins.tim.eos_trace.validation import check_cpu
+
+        eos_check = check_cpu(args, plan)
     shadow = None
     if config.get("shadow_observation"):
         from slime_plugins.tim.shadow.observe import cpu_checks
@@ -133,7 +189,7 @@ def validate(plan):
             assert callable(DistributedOptimizer._get_model_param_range_map)
             assert callable(load_function(args.custom_rollout_log_function_path))
             assert args.score_centering_top_k == 128 and os.environ["TIM_MATRIX_OBSERVATION"] == mode
-            assert args.eval_interval == args.save_interval == int(os.environ["TIM_PIN_CHECKPOINT_INTERVAL"])
+            assert args.eval_interval == args.save_interval
             assert not e["early_updates"]
             shadow.update(matrices.cpu_checks())
     from slime.observability.tensorboard_utils import SummaryWriter
@@ -143,8 +199,16 @@ def validate(plan):
     assert not torch.cuda.is_initialized(), "CPU preflight initialized CUDA"
     return dict(
         passed=True,
+        resume_completed_updates=resume["completed_updates"] if resume else None,
         gpu_jobs_launched=0,
         enable_deterministic_inference=args.sglang_enable_deterministic_inference,
+        enable_deterministic_training=args.deterministic_mode,
+        rollout_max_running_requests=args.sglang_max_running_requests,
+        checkpoint_retention=dict(keep_best=not weight_only, keep_last=True, periodic_interval=pin_interval or None,
+                                  **({"milestone_format": "hf-bf16"} if weight_only else {}),
+                                  **({"milestones": milestones} if milestones else {})),
+        **({"reused_initial_checkpoint": reused_initial} if reused_initial else {}),
+        shadow_observation=config.get("shadow_observation"),
         cuda_initialized=False,
         source_bundle_sha256=plan["source_bundle_sha256"],
         image_id=plan["image_id"],
@@ -157,4 +221,5 @@ def validate(plan):
         noise_validation=noise_validation,
         score_centering_validation=sc_validation,
         shadow_cpu_checks=shadow,
+        eos_trace_cpu_checks=eos_check,
     )
