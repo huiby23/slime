@@ -25,6 +25,7 @@ def validate(plan):
     assert args.sglang_enable_deterministic_inference == config.get("enable_deterministic_inference", False)
     assert args.deterministic_mode == config.get("enable_deterministic_training", False)
     assert args.sglang_max_running_requests == config["rollout"]["max_running_requests"]
+    assert args.sglang_mem_fraction_static == config["rollout"]["mem_fraction"]
     if args.deterministic_mode:
         assert torch.are_deterministic_algorithms_enabled()
         assert all(os.environ.get(key) == value for key, value in DETERMINISTIC_TRAINING_ENV.items())

@@ -12,7 +12,11 @@ from .checkpoint_policy import atomic_json, set_rollout_save, set_trainer_save
 
 
 def protocol(args):
-    assert args.start_rollout_id in (None, 0)
+    resume_step = int(os.environ.get("TIM_RESUME_COMPLETED", "0"))
+    if resume_step:
+        assert args.start_rollout_id == resume_step
+    else:
+        assert args.start_rollout_id in (None, 0)
     assert not args.use_critic and not args.release_train and not args.offload_train
     assert args.rollout_data_transport == "object-store"
     assert args.save_interval == args.eval_interval == 25

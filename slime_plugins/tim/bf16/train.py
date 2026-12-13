@@ -121,7 +121,11 @@ def main():
     expected_optimizer_settings(args)
     baseline.save_checkpoint = save_last
     if initial_checkpoint.enabled():
-        baseline.create_training_models = initial_checkpoint.wrap_create_training_models(baseline.create_training_models)
+        resume_step = int(os.environ.get("TIM_RESUME_COMPLETED", "0"))
+        if resume_step:
+            args.update_weight_start_version = resume_step
+        else:
+            baseline.create_training_models = initial_checkpoint.wrap_create_training_models(baseline.create_training_models)
     baseline.should_run_periodic_action = make_periodic_action(
         baseline.should_run_periodic_action, args.eval_interval, protocol["early_eval_updates"]
     )
