@@ -25,6 +25,9 @@ def generate_rollout(args, rollout_id, data_source, evaluation=False):
             _write_mode(control, "int8", rollout_id)
             deployed = native_generate(args, rollout_id, data_source, evaluation=True)
             record_eval_answers(args, rollout_id, result, deployed)
+        if os.environ.get("TIM_PHASE55") == "a16":
+            from slime_plugins.tim.eos_trace.phase55 import collect
+            collect(args, rollout_id, control)
         completed = True
         return result
     finally:

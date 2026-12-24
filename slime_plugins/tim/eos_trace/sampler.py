@@ -20,8 +20,13 @@ def observe_sampler(forward):
                  top_logprobs_nums, token_ids_logprobs, positions):
         nonlocal checked
         selected = token_ids_logprobs if return_logprob else ()
+        if (os.environ.get("TIM_PHASE55") == "a16" and selected
+                and selected[0] and len(selected[0]) == 4 and selected[0][:2] == list(MODEL_STOP_IDS)):
+            from .phase55 import force
+            return force(forward, self, logits_output, sampling_info, return_logprob,
+                         top_logprobs_nums, selected, positions)
         curvature = logit_cache.enabled()
-        paired_stops = paired_stop_probabilities()
+        paired_stops = paired_stop_probabilities() or bool(os.environ.get("TIM_PHASE55"))
         top1 = top1_sc_enabled()
         if curvature:
             rows = [i for i, ids in enumerate(selected) if ids and len(ids) == 2 and ids[0] == EOS_ID]

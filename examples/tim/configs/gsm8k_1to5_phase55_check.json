@@ -1,0 +1,15 @@
+{
+  "extends": "gsm8k_1to5_int8_rollout.json",
+  "name": "gsm8k_1to5_phase55_check",
+  "eos_trace": "paired",
+  "enable_deterministic_inference": true,
+  "enable_deterministic_training": true,
+  "checkpoint_retention": "last",
+  "training": {
+    "updates": 3,
+    "save_interval": 3
+  },
+  "evaluation": {
+    "interval": 3
+  }
+}

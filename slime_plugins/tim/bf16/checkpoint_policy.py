@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from itertools import chain
 from pathlib import Path
 
-from . import weight_milestones
+from slime_plugins.tim.bf16 import weight_milestones
 
 
 def atomic_json(path, value):
@@ -33,7 +33,8 @@ def _state(root):
     if count < 0:
         raise ValueError("TIM_RETAIN_EARLY_CHECKPOINTS must be nonnegative")
     return {
-        "policy": ("last-hf-milestones" if weight_milestones.enabled()
+        "policy": ("last" if os.environ.get("TIM_LAST_ONLY") == "1"
+                   else "last-hf-milestones" if weight_milestones.enabled()
                    else "best-last-early" if count else "best-last"),
         "best": None,
         "retain_early_completed_updates": count,
@@ -146,7 +147,7 @@ def record_evaluation(root, rollout_id, score, questions, metric="eval/gsm8k"):
     }
     state["latest_evaluation"] = evaluation
     # Initial evaluation has no corresponding trained checkpoint yet.
-    if last is not None and last["rollout_id"] == rollout_id:
+    if state["policy"] != "last" and last is not None and last["rollout_id"] == rollout_id:
         best = state.get("best")
         if best is None or score > best["score"]:
             if weight_milestones.enabled():

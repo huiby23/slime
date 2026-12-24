@@ -191,6 +191,10 @@ def int8_execution_evidence(plan):
             row.get("clean_forward_calls", 0) > 0 and row.get("clean_mode_transitions", 0) > 0
             and row.get("int8_mode_transitions", 0) > 0 for row in workers
         )
+    if arm := plan["environment"].get("TIM_PHASE55"):
+        rollout_passed = rollout_passed and all(
+            row.get("phase55") == arm and row.get("verified_deployments", 0) >= expected
+            and (row.get("a16_calls", 0) > 0) == (arm == "a16") for row in workers)
     return dict(passed=training_passed and rollout_passed and clean_evaluation_passed, training_passed=training_passed,
                 rollout_passed=rollout_passed, training_records=len(training), sampler_workers=len(workers),
                 clean_evaluation_passed=clean_evaluation_passed,
@@ -300,6 +304,17 @@ def main(action):
                 weight_only=trace_mode == TOP1_SC_MODE,
             )
         matrix_evidence = None
+        length_evidence = None
+        if passed and plan["config"].get("shadow_observation") == "length":
+            from slime_plugins.tim.length.validation import check_run
+            length_evidence = check_run(ROOT, record["planned_updates"])
+            if code_51 := plan["environment"].get("TIM_PHASE51_ARM"):
+                from slime_plugins.tim.history.online import check_online, RULES
+                length_evidence["online"] = check_online(ROOT,code_51)
+                length_evidence["committed"], length_evidence["write"] = RULES[code_51]
+            if plan["config"]["name"] in ("gsm8k_1to5_phase51_int8","gsm8k_1to5_phase51_xa"):
+                from slime_plugins.tim.history.validation import check_run as check_history
+                length_evidence["history"] = check_history(ROOT)
         if passed and plan["config"].get("shadow_observation") == "matrices":
             from slime_plugins.tim.shadow.archive import check_run
             pin_interval = int(plan["environment"].get("TIM_PIN_CHECKPOINT_INTERVAL", "0"))
@@ -310,6 +325,7 @@ def main(action):
                 passed=passed,
                 execution=record,
                 matrix_evidence=matrix_evidence,
+                length_evidence=length_evidence,
                 eos_trace_evidence=eos_evidence,
                 checkpoint_evidence=checkpoint_evidence,
                 complete_optimizer_records=complete_records,

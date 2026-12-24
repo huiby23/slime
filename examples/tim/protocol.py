@@ -10,8 +10,10 @@ import math
 from pathlib import Path
 
 SLIME_COMMIT = "0b0c277d5b4cc66efc3b6db269e2e5184e8f3b1e"
-CHECKPOINT_RETENTIONS = ("best-last", "every-25")
+CHECKPOINT_RETENTIONS = ("best-last", "every-25", "last")
 STOP_SC_MODE = "stop-sc"
+ONLINE_51 = {f"gsm8k_1to5_phase51_{code.lower()}": code for code in ("XA","XT","XB","XE")}
+PHASE55 = {"gsm8k_1to5_phase55_a16": "a16", "gsm8k_1to5_phase55_check": "check"}
 TOP1_SC_MODE = "top1-sc"
 PARTIAL_SC_MODES = (STOP_SC_MODE, TOP1_SC_MODE)
 PAIRED_EOS_MODES = ("paired", "paired-curvature", *PARTIAL_SC_MODES)
@@ -138,7 +140,27 @@ def validate_config(config):
     if type(config.get("enable_deterministic_training", False)) is not bool:
         raise ValueError("enable_deterministic_training must be boolean")
     if "checkpoint_retention" in config and config["checkpoint_retention"] not in CHECKPOINT_RETENTIONS:
-        raise ValueError("checkpoint_retention must be best-last or every-25")
+        raise ValueError(f"checkpoint_retention must be one of {CHECKPOINT_RETENTIONS}")
+    length = config.get("shadow_observation") == "length"
+    if config["name"] == "gsm8k_1to5_phase51_int8" or config["name"] in ONLINE_51:
+        if (not length or config["training"]["updates"] != 100 or config["training"]["seed"] != 42
+                or config["rollout"]["precision"] != "int8_sim" or config["rollout"]["max_running_requests"] != 32
+                or config["optimizer"] != dict(lr=3e-6, weight_decay=.01, beta1=.9, beta2=.98)):
+            raise ValueError("Phase 5.1 requires 100 W8A8 updates with the original AdamW schedule")
+    phase55 = PHASE55.get(config["name"])
+    if phase55:
+        t = config["training"]
+        steps, interval = (300, 25) if phase55 == "a16" else (3, 3)
+        if not (config.get("enable_deterministic_inference") and config.get("enable_deterministic_training")
+                and config.get("eos_trace") == "paired" and config["rollout"]["precision"] == "int8_sim"
+                and config["rollout"]["max_running_requests"] == 32 and config["data"]["dataset"] == "gsm8k"
+                and t == dict(updates=steps, save_interval=interval, prompts=16, answers=8, micro_batch_size=1,
+                              seed=42, response_tokens=1024, context_tokens=2048)
+                and config["evaluation"] == dict(interval=interval, early_updates=0, retain_early=0, precision="bf16")
+                and config["optimizer"] == dict(lr=3e-6, weight_decay=.01, beta1=.9, beta2=.98)):
+            raise ValueError("Phase 5.5 requires the pinned native GRPO schedule")
+    if (config.get("checkpoint_retention") == "last") != (length or bool(phase55)):
+        raise ValueError("Last-only retention is reserved for Phase 5 length runs and Phase 5.5")
     sc = config.get("score_centering", {"enabled": False, "top_k": 128})
     if type(sc["enabled"]) is not bool or type(sc["top_k"]) is not int or sc["top_k"] != 128:
         raise ValueError("This SC reproduction requires an explicit boolean and top_k=128")
@@ -167,11 +189,19 @@ def validate_config(config):
                 raise ValueError("The paired-curvature sample IDs must fit below the selected EOS token ID")
     if "shadow_observation" in config:
         matrix = config["shadow_observation"] == "matrices"
-        if (not (matrix or config["shadow_observation"] is True) or sc["enabled"] or config["trainer"] != "bf16"
-            or mode not in (("int8_sim", "fixed_noise") if matrix else ("fixed_noise",))
+        if (not (matrix or length or config["shadow_observation"] is True) or sc["enabled"] or config["trainer"] != "bf16"
+            or mode not in (("int8_sim", "fixed_noise") if matrix or length else ("fixed_noise",))
             or config["rollout"]["temperature"] != 1 or config["rollout"]["top_p"] != 1
             or config["rollout"]["top_k"] != -1 or config["training"]["micro_batch_size"] != 1):
             raise ValueError("Shadow measurement requires uncentered single-card BF16 training with supported rollout precision")
+        if length:
+            t = config["training"]
+            if (not config.get("enable_deterministic_inference") or not config.get("enable_deterministic_training")
+                    or not config["topology"]["colocate"] or config["topology"]["sampler_replicas"] != 1
+                    or (t["prompts"], t["answers"], t["response_tokens"], t["save_interval"]) != (16, 8, 1024, 25)
+                    or config["evaluation"]["interval"] != 25 or config["evaluation"]["retain_early"]
+                    or config["data"]["dataset"] != "gsm8k"):
+                raise ValueError("Length probes require deterministic colocated 16x8 GSM8K and 25-step last saves")
     if config["noise"]["distribution"] not in ("relative_initial", "isotropic"):
         raise ValueError("Unsupported fixed-noise distribution")
     if mode not in ("bf16", "nvfp4_sim", "int8_sim", "fixed_noise"):
@@ -461,7 +491,10 @@ def native_command(config, model="/model", output="/output"):
         )
         add("sglang-json-model-override-args", json.dumps(override))
         add("eval-function-path", "slime_plugins.tim.fixed_noise.eval.generate_rollout")
-    if config.get("shadow_observation") == "matrices":
+    if config.get("shadow_observation") == "length":
+        add("rollout-function-path", "slime_plugins.tim.length.rollout.generate_rollout")
+        add("score-centering-top-k", 128)
+    elif config.get("shadow_observation") == "matrices":
         add("custom-rollout-log-function-path", "slime_plugins.tim.shadow.archive.record_train_answers")
         add("score-centering-top-k", 128)
     if "eos_trace" in config:
@@ -521,6 +554,8 @@ def runtime_environment(config, model="/model"):
     elif mode == "int8_sim":
         env["SGLANG_EXTERNAL_MODEL_PACKAGE"] = "slime_plugins.int8_sim.sglang_models"
         env["INT8_SIM_GEMM_BACKEND"] = "native"
+        if config["name"] in PHASE55:
+            env.update(TIM_PHASE55=PHASE55[config["name"]], TIM_LAST_ONLY="1")
         if config["trainer"] == "int8_sim":
             env["INT8_TRAIN_AUDIT_PATH"] = "/output/int8-training-audit.json"
         env["INT8_QUANTIZATION_AUDIT_PATH"] = "/output/int8-rollout-quantization.json"
@@ -535,6 +570,13 @@ def runtime_environment(config, model="/model"):
             env["TIM_LOGIT_CACHE_ROOT"] = LOGIT_CACHE_ROOT
     if config.get("shadow_observation") == "matrices":
         env["TIM_MATRIX_OBSERVATION"] = mode
+    elif config.get("shadow_observation") == "length":
+        env["TIM_LENGTH_OBSERVATION"] = mode
+        env["TIM_LAST_ONLY"] = "1"
+        if config["name"] == "gsm8k_1to5_phase51_int8" or config["name"] in ONLINE_51:
+            env["TIM_PHASE51"] = "1"
+            if config["name"] in ONLINE_51:
+                env["TIM_PHASE51_ARM"] = ONLINE_51[config["name"]]
     elif config.get("shadow_observation"):
         env["TIM_SHADOW_OUTPUT"] = "/output/shadow"
     pin_interval = checkpoint_pin_interval(config)

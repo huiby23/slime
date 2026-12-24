@@ -148,7 +148,7 @@ def named_masters(model, optimizer):
     return rows, fused
 
 
-def hypothetical_step(fused, group, master, gradient, span):
+def hypothetical_step(fused, group, master, gradient, span, *, collect=None):
     """Run the same fused kernel on private FP32 parameters and moments."""
     p = torch.nn.Parameter(master.detach().flatten()[span].clone())
     p.grad = gradient
@@ -163,6 +163,8 @@ def hypothetical_step(fused, group, master, gradient, span):
                 value = (value.flatten()[span] if value.numel() == master.numel() else value).clone()
             replica.state[p][key] = value
     replica.step()
+    if collect is not None:
+        collect(master, span, replica.state[p])
     return p.detach()
 
 

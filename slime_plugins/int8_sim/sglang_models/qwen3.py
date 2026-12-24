@@ -20,6 +20,9 @@ from ..recipe import INT8Recipe
 from ..sglang_linear import INT8EmbeddingLinearMethod, INT8LinearMethod
 
 
+A16_TARGET = "model.layers.27.mlp.down_proj"
+
+
 class INT8SimQwen3ForCausalLM(Qwen3ForCausalLM):
     def __init__(self, config, *args, **kwargs):
         super().__init__(config, *args, **kwargs)
@@ -59,6 +62,12 @@ class INT8SimQwen3ForCausalLM(Qwen3ForCausalLM):
         control = getattr(config, "int8_sim_control_path", None)
         self._int8_control_path = Path(control) if control else None
         self._int8_mode = "int8"
+        self._phase55 = os.environ.get("TIM_PHASE55")
+        if self._phase55:
+            if (self._phase55 not in ("a16", "check") or expected != 113 or not cache_weights
+                    or backend != "native" or self.get_submodule(A16_TARGET).weight.shape != (1024, 3072)):
+                raise ValueError("Phase 5.5 requires Qwen3-0.6B and 113 cached W8 weights")
+            self._int8_quantized_methods[A16_TARGET].use_a16 = self._phase55 == "a16"
         self._int8_clean_forward_calls = 0
         self._int8_quantized_forward_calls = 0
         self._int8_clean_transitions = 0
@@ -95,13 +104,15 @@ class INT8SimQwen3ForCausalLM(Qwen3ForCausalLM):
             mode = "int8"
         else:
             mode = json.loads(self._int8_control_path.read_text())["mode"]
-        if mode not in ("clean", "int8"):
+        if mode not in ("clean", "int8") and not (mode == "native" and self._phase55 == "a16"):
             raise ValueError("Unknown INT8 precision mode: " + str(mode))
         if mode == self._int8_mode:
             return
         methods = self._int8_clean_methods if mode == "clean" else self._int8_quantized_methods
         for name, method in methods.items():
             self.get_submodule(name).quant_method = method
+        if self._phase55:
+            self._int8_quantized_methods[A16_TARGET].use_a16 = mode == "int8" and self._phase55 == "a16"
         self._int8_mode = mode
         self._int8_clean_transitions += int(mode == "clean")
         self._int8_quantized_transitions += int(mode == "int8")
@@ -141,6 +152,13 @@ class INT8SimQwen3ForCausalLM(Qwen3ForCausalLM):
                 pending_forward_after_load=self._int8_audit_pending_forward,
                 **self._int8_audit_state, **extra,
             )
+            if self._phase55:
+                a16 = [n for n, m in self._int8_quantized_methods.items() if m.use_a16]
+                record.update(phase55=self._phase55, a16_modules=a16,
+                              w8a8_linears=0 if self._int8_mode == "clean" else len(methods) - len(a16),
+                              a16_calls=sum(m.a16_calls for m in methods),
+                              precision={"clean": "bf16", "int8": "w8a8_last_down_w8a16" if a16 else "w8a8_int8",
+                                         "native": "w8a8_int8"}[self._int8_mode])
             path = self._int8_audit_path
             path.parent.mkdir(parents=True, exist_ok=True)
             temporary = path.with_name(path.name + ".tmp." + str(os.getpid()))
@@ -160,6 +178,19 @@ class INT8SimQwen3ForCausalLM(Qwen3ForCausalLM):
             if self._int8_clean_forward_calls == 1:
                 self._write_quantization_audit("first_clean_forward")
             return result
+        if self._phase55 and self._int8_mode == "int8":
+            state = self._int8_audit_state
+            if state.get("last_deployed_generation") != state["weight_generation"]:
+                target = self._int8_quantized_methods[A16_TARGET]
+                protected = self._phase55 == "a16"
+                methods = self._quantization_audit_methods()
+                if (target.use_a16 != protected or (target._w8_float is not None) != protected
+                        or sum(m.use_a16 for m in methods) != int(protected)
+                        or any(m._weight_cache is None for m in methods)):
+                    raise RuntimeError("Incorrect deployed Phase 5.5 projection coverage")
+                state["last_deployed_generation"] = state["weight_generation"]
+                state["verified_deployments"] = state.get("verified_deployments", 0) + 1
+                self._write_quantization_audit("deployed")
         self._int8_quantized_forward_calls += 1
         if self._int8_audit_pending_forward:
             methods = self._quantization_audit_methods()

@@ -42,6 +42,7 @@ def check_cpu(args, plan):
     paired = mode != "pilot-control"
     curvature = logit_cache.enabled()
     stopped = paired_stop_probabilities()
+    phase55 = bool(os.environ.get("TIM_PHASE55"))
     top1 = top1_sc_enabled()
     if stopped:
         assert not args.partial_rollout and not args.dynamic_sampling_filter_path
@@ -92,13 +93,13 @@ def check_cpu(args, plan):
         sample = SimpleNamespace(
             index=3, group_index=1, metadata={}, response_length=0,
             tokens=[1, 2, 7, EOS_ID], status=SimpleNamespace(value="completed"),
-            label="1", weight_versions=["1" if stopped else "0"], reward=1,
+            label="1", weight_versions=["1" if stopped or phase55 else "0"], reward=1,
         )
         q = z.clone()
         if curvature:
             q[:, EOS_ID - 1] += 1.25
             _check_curvature_sampler(q, sample.tokens[-2:])
-        if stopped:
+        if stopped or phase55:
             q[:, MODEL_STOP_IDS[1]] = 5.
             selected, head = _check_stop_sampler(q, sample.tokens[-2:], top1=top1)
         else:
@@ -142,6 +143,11 @@ def check_cpu(args, plan):
                 for field, values in zip(FIELDS, expected, strict=True):
                     np.testing.assert_array_equal(archive[field], values)
                 assert not list(Path(directory).glob("sample-*.bin"))
+            if phase55:
+                for side, logits in (("p", z), ("q", q)):
+                    np.testing.assert_array_equal(archive["backup_logp_" + side], eos_logprob(logits, MODEL_STOP_IDS[1]))
+                    torch.testing.assert_close(torch.from_numpy(archive["stop_logp_" + side]).exp(),
+                                               logits.softmax(-1)[:, list(MODEL_STOP_IDS)].sum(-1))
             if stopped:
                 torch.testing.assert_close(torch.from_numpy(archive["stop_logp_q"]).exp(),
                     q.softmax(-1)[:, list(MODEL_STOP_IDS)].sum(-1))
@@ -172,6 +178,8 @@ def check_cpu(args, plan):
         assert native_eval["score"] == eos_eval["reward"] == 1
         assert eos_eval["correct_natural_stop"] == 1 and eos_eval["truncated"] == 0
     checks = _check_stop_sc_gradient() if stop_sc_enabled() else {}
+    if phase55:
+        checks.update(_check_phase55())
     if top1:
         checks.update(_check_top1_sc_gradient())
         _check_weight_milestones(plan["config"]["checkpoint_milestones"][:2])
@@ -381,3 +389,30 @@ def _check_curvature_sampler(logits, sampled_tokens):
     torch.testing.assert_close(stats[-1], stats[-2], rtol=1e-4, atol=1e-13)
     expected = ((center + direction).softmax(-1)[:, 0] + (center - direction).softmax(-1)[:, 0]) / 2 - .4
     torch.testing.assert_close(stats[-1], expected, rtol=1e-8, atol=1e-13)
+
+def _check_phase55():
+    from slime_plugins.int8_sim.recipe import INT8Recipe, quantize_per_row
+    from slime_plugins.int8_sim.sglang_linear import INT8LinearMethod
+    from .phase55 import panel
+
+    assert len(panel()) == 128 and not paired_stop_probabilities()
+    gen = torch.Generator().manual_seed(55)
+    method = INT8LinearMethod(INT8Recipe(backend="reference"))
+    layer = SimpleNamespace(weight=torch.randn(1024, 3072, generator=gen).bfloat16())
+    x = torch.randn(2, 3072, generator=gen).bfloat16()
+    native = method.apply(layer, x)
+    cached = method._weight_cache
+    method.use_a16 = True
+    def reference():
+        qw, sw = quantize_per_row(layer.weight)
+        return torch.nn.functional.linear(x.float(), qw.float() * sw).bfloat16()
+    protected = method.apply(layer, x)
+    assert method._weight_cache is cached and torch.equal(protected, reference())
+    assert not torch.equal(native, protected) and method.weight_quantizations == 1
+    layer.weight.data.neg_()
+    method.invalidate_weight_cache()
+    assert method._w8_float is None and method._weight_cache is None
+    assert torch.equal(method.apply(layer, x), reference()) and method.weight_quantizations == 2
+    method.use_a16 = False
+    assert torch.equal(method.apply(layer, x), -native) and method.a16_calls == 2
+    return dict(phase55_a16_reference=True, phase55_reload=True, phase55_both_stop_ids=True)

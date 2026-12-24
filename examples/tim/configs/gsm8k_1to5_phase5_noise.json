@@ -1,0 +1,8 @@
+{
+  "extends": "gsm8k_1to5_fixed_noise.json",
+  "name": "gsm8k_1to5_phase5_noise",
+  "shadow_observation": "length",
+  "enable_deterministic_inference": true,
+  "enable_deterministic_training": true,
+  "checkpoint_retention": "last"
+}

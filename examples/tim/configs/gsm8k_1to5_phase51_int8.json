@@ -1,0 +1,6 @@
+{
+  "extends": "gsm8k_1to5_phase5_int8.json",
+  "name": "gsm8k_1to5_phase51_int8",
+  "training": {"updates": 100},
+  "runtime": {"memory_gib": 192}
+}

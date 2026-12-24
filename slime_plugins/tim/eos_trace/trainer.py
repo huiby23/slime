@@ -6,7 +6,7 @@ import os
 import numpy as np
 import torch
 
-from . import logit_cache, paired_stop_probabilities, top1_sc_enabled
+from . import MODEL_STOP_IDS, logit_cache, paired_stop_probabilities, top1_sc_enabled
 from .archive import append_json, atomic_npz, encode_json, root
 from .curvature import FIELDS, row_statistics
 from .probability import eos_logprob, reference_error
@@ -94,6 +94,8 @@ def observe(args, batch, logits, log_probs, masks, get_responses, *, stop_logp=N
         values = [p, advantage.detach().float()]
         if paired_stops:
             values.append(p_stop)
+        elif os.environ.get("TIM_PHASE55"):
+            values.append(eos_logprob(z, MODEL_STOP_IDS[1]))
         values = torch.stack(values).cpu().numpy()
         _samples[sample_id] = (tokens.detach().cpu().numpy(), mask.detach().cpu().numpy(),
                                int(denominator), values)
@@ -151,7 +153,7 @@ def finish(args, step_global_batch_size):
             tokens, mask, denominator, observed, coefficient = _samples[row["sample_id"]]
             start, end = data["token_offsets"][i : i + 2]
             if (not np.array_equal(tokens, data["token_ids"][start:end])
-                    or mask.shape != (sizes[i],) or observed.shape != (3 if stopped else 2, sizes[i])
+                    or mask.shape != (sizes[i],) or observed.shape != (3 if stopped or os.environ.get("TIM_PHASE55") else 2, sizes[i])
                     or coefficient.shape != (sizes[i],) or not np.isfinite(coefficient).all()
                     or not np.isfinite(observed).all() or (observed[0] > 0).any()):
                 raise ValueError("Trainer and sampler do not match on valid decision positions")
@@ -163,8 +165,13 @@ def finish(args, step_global_batch_size):
         keys = ["eos_logp_p", "advantage"]
         if stopped:
             keys.append("stop_logp_p")
+        elif os.environ.get("TIM_PHASE55"):
+            keys.append("backup_logp_p")
         keys.append("native_logprob_ascent")
         data.update(zip(keys, np.concatenate(values, axis=1), strict=True))
+        if os.environ.get("TIM_PHASE55"):
+            data["stop_logp_p"] = np.minimum(np.logaddexp(data["eos_logp_p"], data["backup_logp_p"]), 0.)
+            metadata.update(phase55=os.environ["TIM_PHASE55"], completed_updates=_update - 1)
         if len(data["eos_logp_q"]) != data["response_offsets"][-1]:
             raise ValueError("Missing sampler decision positions")
         if logit_cache.enabled():

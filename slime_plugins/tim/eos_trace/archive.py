@@ -57,6 +57,12 @@ def evidence(output, expected_updates, expected_samples, *, require_curvature=Fa
                     return dict(passed=False, invalid_curvature_step=step)
                 if not np.allclose(data["curvature_p_e"], np.exp(data["eos_logp_p"]), rtol=5e-5, atol=1e-37):
                     return dict(passed=False, curvature_center_mismatch_step=step)
+            if arm := os.environ.get("TIM_PHASE55"):
+                if (metadata.get("phase55") != arm or metadata.get("completed_updates") != step - 1
+                        or any(key not in data or data[key].shape != (count,) or not np.isfinite(data[key]).all()
+                               for key in ("backup_logp_p", "backup_logp_q", "stop_logp_p", "stop_logp_q",
+                                           "advantage", "loss_mask", "native_logprob_ascent"))):
+                    return dict(passed=False, invalid_phase55_step=step)
             if require_stop_sc or require_top1_sc:
                 mode = "top1_sc" if require_top1_sc else "stop_sc"
                 if metadata.get(mode, {}).get("strength") != 1. or any(
@@ -79,6 +85,12 @@ def evidence(output, expected_updates, expected_samples, *, require_curvature=Fa
             positions += count
     passed = rows[-1]["completed_updates"] == expected_updates and (folder / "sampler-reference.json").is_file()
     report = dict(passed=passed, step_files=len(files), sampled_positions=positions)
+    if arm := os.environ.get("TIM_PHASE55"):
+        steps = [0, 3] if arm == "check" else list(range(0, 301, 25))
+        checks = all((folder / f"eval-{k:04d}.npz").is_file() for k in steps)
+        if arm == "a16":
+            checks &= all((output / "panel" / f"step-{k:04d}.json").is_file() for k in steps)
+        report.update(phase55=arm, paired_stops_verified=True, passed=passed and checks)
     if require_curvature:
         report.update(curvature_fields=list(FIELDS), curvature_positions=positions)
     if require_stop_sc or require_top1_sc:

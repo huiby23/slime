@@ -34,6 +34,8 @@ def validate(plan):
     milestones = config.get("checkpoint_milestones", [])
     assert os.environ.get("TIM_PIN_CHECKPOINT_STEPS", "") == ",".join(map(str, milestones))
     weight_only = config.get("eos_trace") == TOP1_SC_MODE
+    last_only = config.get("checkpoint_retention") == "last"
+    assert (os.environ.get("TIM_LAST_ONLY") == "1") == last_only
     assert (os.environ.get("TIM_CHECKPOINT_WEIGHT_ONLY_MILESTONES") == "1") == weight_only
     t, o, e = (config[k] for k in ("training", "optimizer", "evaluation"))
     assert args.bf16 and not args.fp8 and not args.fp4
@@ -184,6 +186,20 @@ def validate(plan):
         assert callable(after_sync) and not args.use_score_centering
         assert "observe.before_update" in Path("/runtime/slime/slime/backends/megatron_utils/model.py").read_text()
         shadow = cpu_checks()
+        if config.get("shadow_observation") == "length":
+            from slime_plugins.tim.length.validation import preflight
+            shadow.update(preflight(args, mode))
+            if plan["environment"].get("TIM_PHASE51_ARM"):
+                from slime_plugins.tim.history.online import cpu_transition_check
+                from megatron.core.optimizer.clip_grads import get_grad_norm_fp32
+                arm = plan["environment"]["TIM_PHASE51_ARM"]
+                assert os.environ["TIM_PHASE51_ARM"] == arm == config["name"].split("_")[-1].upper()
+                assert args.num_rollout == 100 and args.clip_grad == 1 and callable(get_grad_norm_fp32)
+                shadow.update(cpu_transition_check(arm))
+            if config["name"] in ("gsm8k_1to5_phase51_int8","gsm8k_1to5_phase51_xa"):
+                from slime_plugins.tim.history.validation import cpu_check
+                assert os.environ["TIM_PHASE51"] == "1" and args.num_rollout == 100
+                shadow.update(cpu_check())
         if config.get("shadow_observation") == "matrices":
             from slime_plugins.tim.shadow import matrices
             from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
@@ -205,7 +221,7 @@ def validate(plan):
         enable_deterministic_inference=args.sglang_enable_deterministic_inference,
         enable_deterministic_training=args.deterministic_mode,
         rollout_max_running_requests=args.sglang_max_running_requests,
-        checkpoint_retention=dict(keep_best=not weight_only, keep_last=True, periodic_interval=pin_interval or None,
+        checkpoint_retention=dict(keep_best=not (weight_only or last_only), keep_last=True, periodic_interval=pin_interval or None,
                                   **({"milestone_format": "hf-bf16"} if weight_only else {}),
                                   **({"milestones": milestones} if milestones else {})),
         **({"reused_initial_checkpoint": reused_initial} if reused_initial else {}),

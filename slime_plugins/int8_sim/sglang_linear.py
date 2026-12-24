@@ -16,6 +16,8 @@ class INT8LinearMethod(UnquantizedLinearMethod):
         self.cache_weights = cache_weights
         self.fprop_calls = 0
         self.native_gemm_calls = 0
+        self.use_a16 = False
+        self.a16_calls = 0
         self.weight_quantizations = 0
         self.cache_hits = 0
         self.invalidate_weight_cache()
@@ -23,6 +25,7 @@ class INT8LinearMethod(UnquantizedLinearMethod):
     def invalidate_weight_cache(self):
         self._weight_key = self._weight_cache = None
         self.forward_since_invalidation = False
+        self._w8_float = None
 
     def apply(self, layer, x, bias=None):
         if x.dtype != torch.bfloat16 or layer.weight.dtype != torch.bfloat16:
@@ -42,6 +45,7 @@ class INT8LinearMethod(UnquantizedLinearMethod):
                 layer.weight.device, layer.weight.dtype, tuple(layer.weight.shape), tuple(layer.weight.stride()),
             )
             if not self.cache_weights or key != self._weight_key:
+                self._w8_float = None
                 quantized = quantize_per_row(layer.weight)
                 self.weight_quantizations += 1
                 if self.cache_weights:
@@ -49,8 +53,18 @@ class INT8LinearMethod(UnquantizedLinearMethod):
             else:
                 quantized = self._weight_cache
                 self.cache_hits += 1
-            qx, sx = quantize_per_row(matrix)
             qw, sw = quantized
+            if self.use_a16:
+                if bias is not None or qw.shape != (1024, 3072):
+                    raise ValueError("Unexpected Phase 5.5 down projection")
+                if self._w8_float is None:
+                    self._w8_float = qw.float() * sw
+                output = torch.nn.functional.linear(matrix.float(), self._w8_float)
+                self.fprop_calls += 1
+                self.a16_calls += 1
+                self.forward_since_invalidation = True
+                return output.bfloat16().reshape(*x.shape[:-1], 1024)
+            qx, sx = quantize_per_row(matrix)
             output = int8_gemm(qx, sx, qw, sw, output_dtype=x.dtype, backend=self.recipe.backend)
             if bias is not None:
                 output = (output.float() + bias.float()).to(x.dtype)
